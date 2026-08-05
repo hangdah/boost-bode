@@ -196,14 +196,14 @@ void Control_Init(BoostController *p)
     p->flag.SoftStartEn   = SOFTSTART_ENABLE;
 
     // ADC 标定系数: 物理量 = Gain * ADC电压 + Offset
-    p->adc.IL_Gain     = 1.0f;
-    p->adc.IL_Offset   = 0.0f;
-    p->adc.Vout_Gain   = 1.0f;
-    p->adc.Vout_Offset = 0.0f;
-    p->adc.Vin_Gain    = 1.0f;
-    p->adc.Vin_Offset  = 0.0f;
-    p->adc.Iout_Gain   = 1.0f;
-    p->adc.Iout_Offset = 0.0f;
+    p->adc.IL_Gain     = 7.5602f;
+    p->adc.IL_Offset   = -0.0194f;
+    p->adc.Vout_Gain   = 39.749f;
+    p->adc.Vout_Offset = -0.1848f;
+    p->adc.Vin_Gain    = 25.019f;
+    p->adc.Vin_Offset  = 0.2222f;
+    p->adc.Iout_Gain   = 4.9667f;
+    p->adc.Iout_Offset = -0.0147f;
 
     // 初始控制值和限幅
     p->ctr.V_Ref    = 0.0f;
