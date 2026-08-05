@@ -16,14 +16,14 @@
 #include "function.h"
 
 // Rise状态下各控制模式的软启动参数
-#define RISE_V_REF_START    12.0f    // 双环模式电压参考初值
-#define RISE_V_TARGET       24.0f   // 双环模式电压参考目标值
-#define RISE_V_REF_STEP     0.24f    // 每次状态机调用的电压参考步长
-#define RISE_I_REF_START    0.6f    // 单环模式电流参考初值
-#define RISE_I_TARGET       2.0f    // 单环模式电流参考目标值
-#define RISE_I_REF_STEP     0.02f   // 每次状态机调用的电流参考步长
-#define RISE_D_TARGET       0.5f    // 开环模式占空比目标值
-#define RISE_D_STEP         0.005f   // 每次状态机调用的占空比步长
+#define RISE_V_REF_START    60.0f    // 双环模式电压参考初值
+#define RISE_V_TARGET       75.0f   // 双环模式电压参考目标值
+#define RISE_V_REF_STEP     0.15f    // 每次状态机调用的电压参考步长
+#define RISE_I_REF_START    2.0f    // 单环模式电流参考初值
+#define RISE_I_TARGET       6.0f    // 单环模式电流参考目标值
+#define RISE_I_REF_STEP     0.04f   // 每次状态机调用的电流参考步长
+#define RISE_D_TARGET       0.2f    // 开环模式占空比目标值
+#define RISE_D_STEP         0.002f   // 每次状态机调用的占空比步长
 
 
 /*
@@ -191,19 +191,19 @@ void Control_Init(BoostController *p)
     // 电压外环模式: OUTER_LOOP_PI 或 OUTER_LOOP_SMC
     p->flag.OuterLoopMode = OUTER_LOOP_PI;
     // 控制模式: CTRL_MODE_DUAL_LOOP / CTRL_MODE_SINGLE_LOOP / CTRL_MODE_OPEN_LOOP
-    p->flag.CtrlMode      = CTRL_MODE_DUAL_LOOP;
+    p->flag.CtrlMode      = CTRL_MODE_OPEN_LOOP;
     // 软启动开关: SOFTSTART_ENABLE 或 SOFTSTART_DISABLE
     p->flag.SoftStartEn   = SOFTSTART_ENABLE;
 
     // ADC 标定系数: 物理量 = Gain * ADC电压 + Offset
-    p->adc.IL_Gain     = -3.6458f;
-    p->adc.IL_Offset   =  6.1978f;
-    p->adc.Vout_Gain   =  16.311f;
-    p->adc.Vout_Offset = -0.7392f;
-    p->adc.Vin_Gain    =  16.311f;
-    p->adc.Vin_Offset  = -0.7392f;
-    p->adc.Iout_Gain   = -3.6458f;
-    p->adc.Iout_Offset =  6.1978f;
+    p->adc.IL_Gain     = 1.0f;
+    p->adc.IL_Offset   = 0.0f;
+    p->adc.Vout_Gain   = 1.0f;
+    p->adc.Vout_Offset = 0.0f;
+    p->adc.Vin_Gain    = 1.0f;
+    p->adc.Vin_Offset  = 0.0f;
+    p->adc.Iout_Gain   = 1.0f;
+    p->adc.Iout_Offset = 0.0f;
 
     // 初始控制值和限幅
     p->ctr.V_Ref    = 0.0f;
@@ -435,14 +435,14 @@ static float VoltageSMC_Compute(SMController *smc,
 void PWM_Values_Init(BoostController *p)
 {
     p->pwm.CPU_Freq = 150000000.0f;
-    p->pwm.PWM_Freq = 20000.0f;
-    p->pwm.Ts = 0.5f / p->pwm.PWM_Freq;
+    p->pwm.PWM_Freq = 160000.0f;
+    p->pwm.Ts = 1.0f / p->pwm.PWM_Freq;
     p->pwm.Duty = p->ctr.MIN_Duty; // 以最小占空比启动
     // 为增减计数模式计算TBPRD: F_cpu / (2 * F_pwm)
     p->pwm.TBPRD = p->pwm.CPU_Freq/(2.0f * p->pwm.PWM_Freq);
     p->pwm.AComp = p->pwm.Duty * p->pwm.TBPRD;
     p->pwm.BComp = p->pwm.Duty * p->pwm.TBPRD;
-    p->pwm.DeadTime = 1; // 死区时间，单位为SYSCLKOUT周期
+    p->pwm.DeadTime = 0.1f; // 死区时间，单位为us
     EALLOW;
     EPwm1Regs.DBRED = (Uint16)(p->pwm.DeadTime * 150.0f);
     EPwm1Regs.DBFED = (Uint16)(p->pwm.DeadTime * 150.0f);

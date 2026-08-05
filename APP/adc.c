@@ -60,7 +60,7 @@ void ADC_Init(void)
     // 7. 设置触发源和中断使能
     AdcRegs.ADCTRL2.bit.EPWM_SOCA_SEQ1 = 1; // 0: 禁止ePWM SOCA触发SEQ1; 1: 允许ePWM SOCA触发SEQ1
     AdcRegs.ADCTRL2.bit.INT_ENA_SEQ1   = 1; // 0: 禁止SEQ1向CPU请求中断;   1: 允许SEQ1向CPU请求中断
-    AdcRegs.ADCTRL2.bit.EPWM_SOCB_SEQ2 = 1; // 0: 禁止ePWM SOCB触发SEQ2; 1: 允许ePWM SOCB触发SEQ2
+    AdcRegs.ADCTRL2.bit.EPWM_SOCB_SEQ2 = 0; // 0: 禁止ePWM SOCB触发SEQ2; 1: 允许ePWM SOCB触发SEQ2
     AdcRegs.ADCTRL2.bit.INT_ENA_SEQ2   = 1; // 0: 禁止SEQ2向CPU请求中断;   1: 允许SEQ2向CPU请求中断
 
     EDIS;
@@ -112,4 +112,6 @@ interrupt void adc_isr(void)
 #endif
 
     PieCtrlRegs.PIEACK.all = PIEACK_GROUP1;
+
+    LED5_TOGGLE;
 }
