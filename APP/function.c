@@ -200,8 +200,8 @@ void Control_Init(BoostController *p)
     p->adc.IL_Offset   = -0.0194f;
     p->adc.Vout_Gain   = 39.749f;
     p->adc.Vout_Offset = -0.1848f;
-    p->adc.Vin_Gain    = 25.019f;
-    p->adc.Vin_Offset  = 0.2222f;
+    p->adc.Vin_Gain    = 25.151f;
+    p->adc.Vin_Offset  = -0.3459f;
     p->adc.Iout_Gain   = 4.9667f;
     p->adc.Iout_Offset = -0.0147f;
 

@@ -4,22 +4,38 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概述
 
-TI C2000 (TMS320F28335) 微逆变器 Boost 升压变换器控制程序**模板**（`dah_boost_template`）。CCS 12.8.0 工程，TI CGT 22.6.1.LTS，COFF 格式，FPU32 硬件浮点。
+TI C2000 (TMS320F28335) 微逆变器 600 W 同步整流 Boost 升压变换器控制程序（`dah_boost_600w`）。CCS 12.8.0 工程，TI CGT 22.6.1.LTS，COFF 格式，FPU32 硬件浮点。
+
+### 硬件规格基准
+
+`600w_boost_spec.md` 是功率级硬件规格的权威来源：
+
+| 项目 | 规格 |
+| --- | --- |
+| 整流方式 | 同步整流 |
+| 额定功率 | 600 W |
+| 输入/输出电压 | 30～60 V / 75 V |
+| 开关频率 | 160 kHz |
+| 电感 | 46 µH ±20% |
+| 输入电容 | 220 µF ×2 插件电解 + 33 µF ×2 贴片电解 + 2.2 µF ×2 1206 陶瓷 |
+| 输出电容 | 220 µF ×4 插件电解 + 33 µF ×2 贴片电解 + 4.7 µF ×4 1206 陶瓷 + 100 nF ×1 1206 陶瓷 |
+
+修改 PWM、电压目标、电流限幅、死区、ADC 标定、保护阈值或控制器参数时，必须同时核对该规格和实际硬件。
 
 ## 构建与调试
 
 - **IDE**: Code Composer Studio 12.8.0，打开 `.ccsproject` 即可导入工程
-- **CCS 项目名**: `dah_boost_template`（见 `.project`）。注意 `.launches/dah_boost_v5_for_double_direction.launch` 是旧工程遗留的启动配置，名称不代表本工程
+- **CCS 项目名**: `dah_boost_600w`（见 `.project`）。注意 `.launches/dah_boost_v5_for_double_direction.launch` 是旧工程遗留的启动配置，名称不代表本工程
 - **编译器**: TI C2000 CGT 22.6.1.LTS (`D:/apps/ccstudio/ccs/tools/compiler/ti-cgt-c2000_22.6.1.LTS`)
-- **输出**: `Debug/dah_boost_template.out`
+- **输出**: `Debug/dah_boost_600w.out`
 - **调试器**: XDS100v1 USB JTAG (`targetConfigs/TMS320F28335.ccxml`，注意是 v1 不是 v2)
 - **构建**: CCS IDE 中点 Build，或命令行在 `Debug/` 目录下执行 `make`（依赖 CCS 生成的 makefile）
 
 ### ⚠️ 链接配置当前不一致（重要）
 
 - `.cproject` / `.ccsproject` 声明 `LINKER_COMMAND_FILE=28335_RAM_lnk.cmd`（RAM 调试），但**该文件不存在于工程中**
-- 现有构建产物（`Debug/makefile` + `Debug/dah_boost_template.map`，构建于 2026-07-11）实际链接的是 `DSP2833x_Librsries/F28335.cmd`（Flash）+ `DSP2833x_Librsries/DSP2833x_Headers_nonBIOS.cmd` + `IQmath.lib`；map 显示 `.TI.ramfunc` 装载于 FLASHD(0x320000)、运行于 RAML0，`.text` 在 FLASHA，入口 0x3388ee → **最后一次实际构建是 Flash 部署**
-- `_FLASHOK` 已在 `function.h:18` 定义为 `1`，`main.c` 中的 ramfunc memcpy 生效（与 Flash 链接一致）
+- 现有构建产物（`Debug/makefile` + `Debug/dah_boost_600w.map`）实际链接的是 `DSP2833x_Librsries/F28335.cmd`（Flash）+ `DSP2833x_Librsries/DSP2833x_Headers_nonBIOS.cmd` + `IQmath.lib`；map 显示 `.TI.ramfunc` 装载于 FLASHD、运行于 RAML0，**最后一次实际构建是 Flash 部署**
+- `_FLASHOK` 已在 `APP/APP_Libraries/function.h` 中定义为 `1`，`APP/boost_app.c` 中的 ramfunc memcpy 生效（与 Flash 链接一致）
 - **后果**: 现在直接重新 Build 会按 `.cproject` 引用缺失的 `28335_RAM_lnk.cmd`，链接会失败。动手改代码前先定方案：
   - **Flash 部署**（与现有产物一致）：把工程链接器设置改为 `DSP2833x_Librsries/F28335.cmd`
   - **RAM 调试**：恢复/补齐 `28335_RAM_lnk.cmd`，并把 `_FLASHOK` 置 0
@@ -29,7 +45,7 @@ TI C2000 (TMS320F28335) 微逆变器 Boost 升压变换器控制程序**模板**
 
 ### 核心设计模式：句柄架构 (Handle-based Architecture)
 
-全部控制状态封装在 `BoostController` 结构体（`APP/APP_Libraries/function.h:143-149`），包含四个子结构：
+全部控制状态封装在 `APP/APP_Libraries/function.h` 的 `BoostController` 结构体中，包含四个子结构：
 
 | 子结构 | 用途 |
 |--------|------|
@@ -42,13 +58,13 @@ TI C2000 (TMS320F28335) 微逆变器 Boost 升压变换器控制程序**模板**
 
 ### 控制策略
 
-**控制模式选择**（枚举定义于 `function.h:41-54`，当前值在 `Control_Init()` 中设置，`APP/function.c:171`）:
+**控制模式选择**（枚举定义于 `APP/APP_Libraries/function.h`，当前值在 `APP/function.c` 的 `Control_Init()` 中设置）:
 
 | 模式 | 枚举值 | `CtrlMode` | 说明 |
 |------|--------|-----------|------|
-| 双闭环 (默认) | `CTRL_MODE_DUAL_LOOP` | 0 | 电压外环 PI → 电流内环 (PI 或 SMC) |
+| 双闭环 | `CTRL_MODE_DUAL_LOOP` | 0 | 电压外环 PI → 电流内环 (PI 或 SMC) |
 | 电流单环 | `CTRL_MODE_SINGLE_LOOP` | 1 | 仅电流内环，I_Ref 由软启斜坡直接给定 |
-| 开环 | `CTRL_MODE_OPEN_LOOP` | 2 | 占空比由软启斜坡直接给定，无反馈 |
+| 开环（当前默认） | `CTRL_MODE_OPEN_LOOP` | 2 | 占空比由软启斜坡直接给定，无反馈 |
 
 电流内环可选两种算法（`InnerLoopMode`）:
 - `INNER_LOOP_PI` = 0（当前默认）：增量式 PI
@@ -69,41 +85,41 @@ TI C2000 (TMS320F28335) 微逆变器 Boost 升压变换器控制程序**模板**
 - `sat()` 为边界层饱和函数，在 ±Phi 范围内线性，范围外硬切换，消除抖振
 - 参数: `K=0.05`, `Phi=0.5`, 输出限幅 [0.1, 0.7]
 - 关键函数: `SMC_Init()` / `SMC_Reset()` / `SMC_Compute()`（均位于 `APP/function.c`）
-- 注意: Vin 当前恒为 0（未采样，见 ADC 通道映射），SMC 需要 Vin 传感器接入才能正确计算 D_eq
+- 注意: Vin 已纳入 ADC 采样和线性标定，SMC 上电前仍必须确认 Vin/Vout 采样值和标定系数有效
 
-**双点采样** (ePWM 触发 ADC):
-- 谷值采样: SEQ1, SOCA 在 TBCTR=0 触发 → `Process_Valley_Samples()`（读 RESULT0-3）
-- 峰值采样: SEQ2, SOCB 在 TBCTR=PRD 触发 → `Process_Peak_Samples()`（读 RESULT4-7）
-- **两个 SEQ 中断都会完整执行 采样 → `Control_Loop_Compute()` → `PWM_Update()`**，即每个 PWM 周期快速环跑 2 次
+**PWM 同步采样** (ePWM 触发 ADC):
+- 当前有效路径为 SEQ1：SOCA 在 TBCTR=0 触发 → `Process_Valley_Samples()`（读 RESULT0-3）→ `Control_Loop_Compute()` → `PWM_Update()`
+- ePWM 已在 TBCTR=PRD 产生 SOCB，但 `ADC_Init()` 中 `EPWM_SOCB_SEQ2=0`，因此 SEQ2/`Process_Peak_Samples()` 当前不会由 PWM 触发
+- 在 160 kHz PWM 下，当前快速采样和控制路径约每周期执行 1 次，即约 160 kHz
 - ADC 结果经 IIR 低通滤波 (`IIR_ALPHA=0.001f`) 和线性标定转为物理量（物理量 = Gain × ADC电压 + Offset）
-- 同步采样模式 (`SMODE_SEL=1`)：每个 CONV 同时采 A/B 两路，A 路结果 → RESULTn，B 路结果 → RESULTn+4
+- ADC 使用双序列器和同步采样模式 (`SMODE_SEL=1`)
 
-**ADC 通道映射** (同步采样，SEQ1 与 SEQ2 通道选择相同):
+**采样处理函数对 ADC 结果的映射**:
 
-| 转换位 | 通道 (同步对) | 物理量 | ADCRESULT | 状态 |
-|--------|--------------|--------|-----------|------|
-| CONV00/04 | A0 / B0 | IL (电感电流) | RESULT0/4 | **已使用**（谷值读 RESULT0，峰值读 RESULT4） |
-| CONV01/05 | A1 / B1 | Vout (输出电压) | RESULT1/5 | **已使用** |
-| CONV02/06 | A0 / B0 | (同 IL，冗余) | RESULT2/6 | 已读取、已滤波，但未使用 |
-| CONV03/07 | A1 / B1 | (同 Vout，冗余) | RESULT3/7 | 已读取、已滤波，但未使用 |
+| ADCRESULT | 物理量 | 当前状态 |
+| --- | --- | --- |
+| RESULT0 / RESULT4 | `IL` | 已采样、滤波并标定 |
+| RESULT1 / RESULT5 | `Vout` | 已采样、滤波并标定 |
+| RESULT2 / RESULT6 | `Vin` | 已采样、滤波并标定 |
+| RESULT3 / RESULT7 | `Iout` | 已采样、滤波并标定 |
 
-`Vin` 和 `Iout` 在采样函数中被赋值为 `0.0f`，标定系数也为 0 — **这两个传感器尚未接入**。注意：`Iout` 恒为 0 使 `ShortOff()` 短路保护永远无法触发。
+四路信号都有独立的 Gain/Offset。实际运行前必须用已知输入核对原始码、极性和标定结果，否则 SMC 和短路判断都不可信。
 
 ### 中断系统架构
 
 | 中断源 | PIE/CPU | 周期 | 功能 |
 |--------|---------|------|------|
-| ADC SEQ1/SEQ2 | PIE Group1 INT6 | PWM 同步，每周期 2 次 (20kHz) | **快速环**: ADC 采样 → 双环 PI 计算 → PWM 更新 |
+| ADC SEQ1（SEQ2 触发当前关闭） | PIE Group1 INT6 | PWM 同步，每周期 1 次 (160 kHz) | **快速环**: ADC 采样 → 按模式计算控制量 → PWM 更新 |
 | CPU Timer1 | XINT13 (CPU) | 5ms (150MHz, 5000μs) | **慢速环**: 状态机 `State_M` |
 | CPU Timer0 | PIE Group1 INT7 | 10ms 配置（main.c 未调用 `Timer0_Init`） | 备用快速环（未启用；ISR 仅调 `Adc_Sample_Process`=谷值采样，PI/PWM 更新被注释） |
 
 中断优先级: ADC (CPU INT1) > Timer1 (CPU INT13)
 
-**重要**: Timer1 ISR (`APP/timer1.c:67`) 中 `SlowP(p)` 被注释掉了，当前仅执行 `State_M(p)`。软件保护 OCP/OVP/UVP **未在中断中周期检测**（`SwOCP`/`SwOVP`/`SwUVP` 只被 `SlowP` 调用）。如需启用周期性软件保护，取消 `timer1.c:67` 的注释。
+**重要**: Timer1 ISR (`APP/timer1.c`) 中 `SlowP(p)` 被注释掉了，当前仅执行 `State_M(p)`。软件保护 OCP/OVP/UVP **未在中断中周期检测**（`SwOCP`/`SwOVP`/`SwUVP` 只被 `SlowP` 调用）。如需启用周期性软件保护，需先核对阈值与调度周期，再恢复该调用。
 
 ### 状态机
 
-`StateM` 枚举（`function.h:32-39`）定义五个状态：
+`APP/APP_Libraries/function.h` 中的 `StateM` 枚举定义五个状态：
 
 ```
 Init → Wait(1.5s延时) → Rise(参考斜坡) → Run(正常运行) → Err(故障锁死)
@@ -111,7 +127,7 @@ Init → Wait(1.5s延时) → Rise(参考斜坡) → Run(正常运行) → Err(�
 
 - **Init**: 清除故障标志，转 Wait
 - **Wait**: 延时约 1.5s（300 次 × 5ms Timer1），等待电源稳定，转 Rise
-- **Rise**: 按 `CtrlMode` 斜坡——双环 `V_Ref` 0→24V（步长 0.1V/5ms）；单环 `I_Ref` 0.6→2.4A；开环 `u` 0.1→0.3。首次进入时复位 PI/SMC 并使能 PWM，斜坡完成后转 Run
+- **Rise**: 按 `CtrlMode` 斜坡——双环 `V_Ref` 60→75 V（步长 0.15 V/5 ms）；单环 `I_Ref` 2→6 A（步长 0.04 A/5 ms）；开环 `u` 0.1→0.2（步长 0.002/5 ms）。首次进入时复位 PI/SMC 并使能 PWM，斜坡完成后转 Run
 - **Run**: 正常运行，快速 PI 环在 ADC 中断中持续运行（当前 ISR 中无慢速保护）
 - **Err**: 关闭 PWM，锁死（需复位恢复）
 
@@ -122,7 +138,7 @@ Init → Wait(1.5s延时) → Rise(参考斜坡) → Run(正常运行) → Err(�
 | 软件 OCP | IL > 15A (Run态) | 100 次 (500ms) | `SwOCP()` via `SlowP()` |
 | 软件 OVP | Vout > 150V | 20 次 (100ms) | `SwOVP()` via `SlowP()` |
 | 软件 UVP | Vout < 25V (Run态) | 100 次 (500ms) | `SwUVP()` via `SlowP()` |
-| 输出短路 | Iout > 15A && Vout < 7.5V | 立即 | `ShortOff()`（依赖 Iout 采样，当前无法触发） |
+| 输出短路 | Iout > 15A && Vout < 7.5V | 立即 | `ShortOff()`（已实现但未被调度） |
 | 硬件 TZ | TZ1 引脚 + 软件 `TZFRC.OST` | 单次触发 | ePWM 硬件关断 (TZ_FORCE_LO) |
 
 ⚠️ `SlowP()` 和 `ShortOff()` 当前都**未被任何中断调用** → 软件保护实际不生效，目前仅靠硬件 TZ1。
@@ -132,16 +148,16 @@ Init → Wait(1.5s延时) → Rise(参考斜坡) → Run(正常运行) → Err(�
 
 - **MPPT** (`APP/mppt.c` + `mppt.h`): 扰动观察法 (P&O) 数据结构和函数，**未集成**到 Boost 控制环路
 - **exit** (`APP/exit.c`): XINT1 外部中断/按键初始化（GPIO12），main.c 未调用
-- **LED** (`APP/led.c` + `led.h`): GPIO64-68 (LED5-1) 与 GPIO10-11 (LED6-7)；Timer1 ISR 中 LED1 每 5ms 翻转，采样函数中 LED2 翻转
+- **LED** (`APP/led.c` + `led.h`): GPIO64-68 (LED5-1) 与 GPIO10-11 (LED6-7)；Timer1 ISR 中 LED1 每 5 ms 翻转，ADC ISR 使用 LED5 标记执行时间
 
 ### 关键参数速查
 
-- CPU 频率: 150MHz；PWM 频率: 20kHz（TBPRD = 150e6/(2×20e3) = 3750，增减计数模式）
-- 目标电压 V_TARGET: 24V；占空比范围: [0.1, 0.7]
-- PI 参数: `V_Ki=113.5965`, `V_Kp=0.4911`；`I_Ki=3155105.4373/TBPRD`, `I_Kp=832.1417/TBPRD`；`Ki_Ts=Ki*Ts` 预乘
-- 电压环限幅: OutMax=9.0 (I_Ref 上限 9A), OutMin=0；误差钳位 ±5V
-- 死区: `pwm.DeadTime=1`（意图单位为 SYSCLKOUT 周期），但实际写入 `DBRED=DBFED=150` 个 TBCLK → 约 1µs @150MHz（HSPCLKDIV=CLKDIV=1）
-- 标定系数: IL_Gain=-3.6458, IL_Offset=6.1978；Vout_Gain=16.311, Vout_Offset=-0.7392
+- CPU 频率: 150 MHz；PWM 频率: 160 kHz（增减计数模式，`TBPRD = 150e6/(2×160e3)`）
+- 硬件输出目标/双环 `RISE_V_TARGET`: 75 V；当前默认开环占空比目标: 0.2；占空比范围: [0.1, 0.7]
+- PI 参数: `V_Ki=80.5714`, `V_Kp=0.3583`；`I_Ki=1143478.4318/TBPRD`, `I_Kp=487.0020/TBPRD`；`Ki_Ts=Ki*Ts` 预乘
+- 电压环限幅: OutMax=3.0 A, OutMin=0；误差钳位 ±5 V
+- 死区: `pwm.DeadTime=0.1` µs，写入 `DBRED=DBFED=15` 个 TBCLK @150 MHz（HSPCLKDIV=CLKDIV=1）
+- 标定系数: `IL=7.5602*x-0.0194`，`Vout=39.749*x-0.1848`，`Vin=25.151*x-0.3459`，`Iout=4.9667*x-0.0147`
 
 ### 文件依赖关系
 

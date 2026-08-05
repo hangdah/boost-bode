@@ -69,6 +69,7 @@ void ADC_Init(void)
 #pragma CODE_SECTION(adc_isr, ".TI.ramfunc")
 interrupt void adc_isr(void)
 {
+    LED5_ON;
     BoostController *p = GetBoostHandle();
 
     if (AdcRegs.ADCST.bit.INT_SEQ1 == 1)
@@ -113,5 +114,5 @@ interrupt void adc_isr(void)
 
     PieCtrlRegs.PIEACK.all = PIEACK_GROUP1;
 
-    LED5_TOGGLE;
+    LED5_OFF;
 }

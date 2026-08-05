@@ -1,14 +1,29 @@
-# dah_boost_template
+# dah_boost_600w
 
-基于 TI C2000 **TMS320F28335** 的 Boost 升压变换器数字控制工程模板。工程使用 Code Composer Studio（CCS）开发，围绕 ePWM、ADC、CPU Timer、Trip-Zone、SCI 和外部 DAC 搭建了完整的控制程序框架，适合用于 Boost 功率级的开环调试、闭环控制算法开发和实验平台验证。
+基于 TI C2000 **TMS320F28335** 的 600 W 同步整流 Boost 升压变换器数字控制工程。工程使用 Code Composer Studio（CCS）开发，围绕 ePWM、ADC、CPU Timer、Trip-Zone、SCI 和外部 DAC 搭建了完整的控制程序框架，适合用于 Boost 功率级的开环调试、闭环控制算法开发和实验平台验证。
 
 > 本项目直接控制功率器件，错误的采样标定、PWM 极性、占空比或保护配置可能损坏硬件。首次运行请断开功率级或禁止 PWM 输出，确认波形和保护逻辑后，再使用限流电源进行低压测试。
+
+## 硬件规格
+
+| 项目 | 规格 |
+| --- | --- |
+| 整流方式 | 同步整流 |
+| 额定功率 | 600 W |
+| 输入电压 | 30～60 V |
+| 输出电压 | 75 V |
+| 开关频率 | 160 kHz |
+| 电感 | 46 µH ±20% |
+| 输入电容 | 220 µF ×2 插件电解 + 33 µF ×2 贴片电解 + 2.2 µF ×2 1206 陶瓷 |
+| 输出电容 | 220 µF ×4 插件电解 + 33 µF ×2 贴片电解 + 4.7 µF ×4 1206 陶瓷 + 100 nF ×1 1206 陶瓷 |
+
+以上硬件参数以 `600w_boost_spec.md` 为准。控制器参数、采样标定和保护阈值必须结合该功率级重新核对。
 
 ## 工程特点
 
 - 面向 TMS320F28335，系统时钟为 150 MHz，使用硬件 FPU32。
-- ePWM1 工作在增减计数模式，默认开关频率为 20 kHz，占空比限制为 0.1～0.7。
-- ePWM 在计数器谷值和峰值分别触发 ADC，实现每个 PWM 周期两次同步采样和控制计算。
+- ePWM1 工作在增减计数模式，默认开关频率为 160 kHz，占空比限制为 0.1～0.7。
+- ePWM 在计数器谷值产生 SOCA 触发 ADC SEQ1，当前每个 PWM 周期执行一次同步采样和控制计算。
 - 支持开环、电流单环、电压电流双环三种控制结构。
 - 电流内环和电压外环均提供 PI/滑模控制（SMC）选择，其中 PI 为默认环路算法。
 - 开环、电流单环 PI 和电压电流双环 PI 均已在配套实验平台完成验证；SMC 尚未进行硬件验证。
@@ -23,20 +38,20 @@
 
 | 项目 | 默认值 |
 | --- | --- |
-| 主控制模式 | 电压电流双环 `CTRL_MODE_DUAL_LOOP` |
+| 主控制模式 | 开环 `CTRL_MODE_OPEN_LOOP` |
 | 电流内环 | PI `INNER_LOOP_PI` |
 | 电压外环 | PI `OUTER_LOOP_PI` |
 | 软启动 | 启用 |
-| 双环电压参考 | 12 V → 24 V，每 5 ms 增加 0.24 V |
-| PWM 频率 | 20 kHz |
-| 控制计算频率 | 约 40 kHz |
+| 开环占空比软启动 | 0.1 → 0.2，每 5 ms 增加 0.002 |
+| PWM 频率 | 160 kHz |
+| 控制计算频率 | 约 160 kHz（当前仅 SOCA/SEQ1 触发） |
 | 占空比范围 | 0.1～0.7 |
 | Timer1 周期 | 5 ms |
 | 上电等待时间 | 约 1.5 s |
 | SCI-A | 启用，115200 baud |
 | TLV5620 DAC 调试 | 关闭 |
 
-启动后 PWM 首先由单次 Trip 事件保持关闭。状态机经过 `Init -> Wait -> Rise` 后才清除 Trip 并启用输出；在当前双环 PI 模式下，电压参考从 12 V 按每 5 ms 增加 0.24 V，最终到达 24 V。
+启动后 PWM 首先由单次 Trip 事件保持关闭。状态机经过 `Init -> Wait -> Rise` 后才清除 Trip 并启用输出；在当前开环模式下，占空比从 0.1 按每 5 ms 增加 0.002，最终到达 0.2。
 
 ## 软件架构
 
@@ -72,9 +87,9 @@ Timer1 中断（5 ms）
 ePWM1 采用中心对齐 PWM：
 
 - `TBCTR = 0` 时产生 SOCA，触发 ADC SEQ1，处理谷值采样；
-- `TBCTR = TBPRD` 时产生 SOCB，触发 ADC SEQ2，处理峰值采样；
-- 两次 ADC 中断都会执行采样、控制计算和 PWM 更新，因此快速控制路径的调用频率约为 40 kHz；
-- ePWM1A/1B 使用硬件死区模块，当前 `DBRED` 和 `DBFED` 均写入 150 个 TBCLK，约为 1 μs；
+- `TBCTR = TBPRD` 时 ePWM 仍产生 SOCB，但 `EPWM_SOCB_SEQ2` 当前为 0，因此 ADC SEQ2 峰值采样未触发；
+- 当前有效的 SEQ1 中断执行采样、控制计算和 PWM 更新，快速控制路径的调用频率约为 160 kHz；
+- ePWM1A/1B 使用硬件死区模块，当前 `DBRED` 和 `DBFED` 均写入 15 个 TBCLK，约为 0.1 μs；
 - TZ1 配置为单次 Trip 输入，触发后 ePWM1A/1B 均被强制拉低。
 
 ### 2. ADC 数据处理
@@ -102,9 +117,9 @@ ADC 工作在双序列器、同步采样模式，当前控制流程实际使用�
 
 | 控制模式 | 说明 | 软启动目标 |
 | --- | --- | --- |
-| `CTRL_MODE_OPEN_LOOP` | 不执行反馈控制，直接给定占空比 | `u: 0.1 -> 0.5` |
-| `CTRL_MODE_SINGLE_LOOP` | 电流 PI 或 SMC 单环 | `I_Ref: 0.6 A -> 2.0 A` |
-| `CTRL_MODE_DUAL_LOOP` | 电压外环生成电流参考，电流内环生成占空比 | `V_Ref: 12 V -> 24 V` |
+| `CTRL_MODE_OPEN_LOOP` | 不执行反馈控制，直接给定占空比（当前默认） | `u: 0.1 -> 0.2` |
+| `CTRL_MODE_SINGLE_LOOP` | 电流 PI 或 SMC 单环 | `I_Ref: 2 A -> 6 A` |
+| `CTRL_MODE_DUAL_LOOP` | 电压外环生成电流参考，电流内环生成占空比 | `V_Ref: 60 V -> 75 V` |
 
 PI 控制器采用增量式计算并带输出限幅。开环、电流单环 PI 和电压电流双环 PI 已在配套实验平台验证可用。SMC 已实现电流内环和电压外环，但尚未完成硬件验证，其模型参数、输出电容和控制增益必须结合实际硬件重新辨识和整定，不应直接用于功率实验。
 
@@ -185,7 +200,7 @@ D:\AAAstudy\DSPF28335_Program\DSP2833x_Libraries\DSP2833x_headers\include
 1. 打开 CCS。
 2. 选择 **File > Import > CCS Projects**。
 3. 选择本仓库根目录。
-4. 导入工程 `dah_boost_template`。
+4. 导入工程 `dah_boost_600w`。
 5. 检查目标器件为 TMS320F28335，编译器为 TI C2000 22.6.1.LTS。
 
 ### 3. 检查链接配置
@@ -212,7 +227,7 @@ DSP2833x_Librsries/DSP2833x_Headers_nonBIOS.cmd
 gmake -C Debug all
 ```
 
-生成文件通常为 `Debug/dah_boost_template.out`。由于 `Debug/` 中的 makefile 由 CCS 自动生成且包含本机路径，工程迁移后应先在 CCS 中重新生成构建文件。
+生成文件通常为 `Debug/dah_boost_600w.out`。由于 `Debug/` 中的 makefile 由 CCS 自动生成且包含本机路径，工程迁移后应先在 CCS 中重新生成构建文件。
 
 ### 5. 下载与调试
 
