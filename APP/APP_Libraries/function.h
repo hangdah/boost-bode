@@ -80,6 +80,10 @@ typedef struct
     unsigned int    OuterLoopMode;  // 电压外环模式: OUTER_LOOP_PI / OUTER_LOOP_SMC
     unsigned int    CtrlMode;       // 控制模式: CTRL_MODE_DUAL_LOOP / SINGLE_LOOP / OPEN_LOOP
     unsigned int    SoftStartEn;    // 软启动使能: SOFTSTART_ENABLE / SOFTSTART_DISABLE
+    unsigned int    VinFeedforwardEnable;   // Runtime enable for Vin feedforward
+    unsigned int    IoutFeedforwardEnable;  // Runtime enable for Iout feedforward
+    unsigned int    VinFeedforwardActive;   // Vin feedforward is currently applied
+    unsigned int    IoutFeedforwardActive;  // Iout feedforward is currently applied
     unsigned int    Error;          // 故障标志
     unsigned int    RiseInitialized;// Rise状态入口初始化标志
 } Flags;
@@ -155,6 +159,19 @@ typedef struct
     float   u;                    // 最终控制量输出 (写入 PWM 比较器)
     float   V_Ref;               // 电压参考值
     float   I_Ref;               // 电流参考值 (电压外环输出 → 电流内环输入)
+    float   VinFFGain;            // Vin feedforward gain
+    float   IoutFFGain;           // Iout feedforward gain
+    float   DutyFF;               // Applied Vin feedforward duty
+    float   IRefFF;               // Applied Iout feedforward current reference
+    float   DutyFeedback;         // Inner PI feedback contribution
+    float   IRefFeedback;         // Outer PI feedback contribution
+    float   VinFFMin;             // Minimum valid Vin for feedforward
+    float   VoutFFMin;            // Minimum valid Vout for feedforward
+    float   IoutFFMin;            // Iout noise floor for feedforward
+    float   VinFFBlend;           // Vin feedforward blend factor
+    float   IoutFFBlend;          // Iout feedforward blend factor
+    float   VinFFBlendTime;       // Vin feedforward blend time in seconds
+    float   IoutFFBlendTime;      // Iout feedforward blend time in seconds
     float   MAX_Duty, MIN_Duty;  // 占空比限幅
     float   DeadTime;
     float   MAX_DeadTime, MIN_DeadTime;

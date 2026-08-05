@@ -49,6 +49,17 @@ static void SwUVP(BoostController *p);
 static void ValInit(BoostController *p);
 static inline float SMC_sat(float x);
 static inline float SMC_Clamp(float value, float minValue, float maxValue);
+static float Feedforward_UpdateBlend(float blend, float blendTime, float Ts, Uint16 enable);
+static void Vin_Feedforward_Reset(BoostController *p);
+static void Iout_Feedforward_Reset(BoostController *p);
+static void Feedforward_Reset(BoostController *p);
+static float PI_ComputeIncremental_AntiWindupLimited(PIController *pi,
+                                                      float ref,
+                                                      float fbk,
+                                                      float outMin,
+                                                      float outMax);
+static float Vin_Feedforward_Compute(BoostController *p);
+static float Iout_Feedforward_Compute(BoostController *p);
 static float VoltageSMC_Compute(SMController *smc,
                                 float Vref,
                                 float Vout,
@@ -195,6 +206,12 @@ void Control_Init(BoostController *p)
     // 软启动开关: SOFTSTART_ENABLE 或 SOFTSTART_DISABLE
     p->flag.SoftStartEn   = SOFTSTART_ENABLE;
 
+    // Feedforward switches are runtime variables and default to disabled.
+    p->flag.VinFeedforwardEnable  = 0U;
+    p->flag.IoutFeedforwardEnable = 0U;
+    p->flag.VinFeedforwardActive  = 0U;
+    p->flag.IoutFeedforwardActive = 0U;
+
     // ADC 标定系数: 物理量 = Gain * ADC电压 + Offset
     p->adc.IL_Gain     = 7.5602f;
     p->adc.IL_Offset   = -0.0194f;
@@ -211,6 +228,21 @@ void Control_Init(BoostController *p)
     p->ctr.u        = 0.0f;
     p->ctr.MAX_Duty = 0.7f;
     p->ctr.MIN_Duty = 0.1f;
+
+    // Feedforward parameters for the current 30-60V / 75V power stage.
+    p->ctr.VinFFGain       = 1.0f;
+    p->ctr.IoutFFGain      = 1.0f;
+    p->ctr.VinFFMin        = 20.0f;
+    p->ctr.VoutFFMin       = 30.0f;
+    p->ctr.IoutFFMin       = 0.1f;
+    p->ctr.VinFFBlendTime  = 0.020f;
+    p->ctr.IoutFFBlendTime = 0.020f;
+    p->ctr.DutyFF          = 0.0f;
+    p->ctr.IRefFF          = 0.0f;
+    p->ctr.DutyFeedback    = 0.0f;
+    p->ctr.IRefFeedback    = 0.0f;
+    p->ctr.VinFFBlend      = 0.0f;
+    p->ctr.IoutFFBlend     = 0.0f;
 
     // 控制器参数初始化，调用顺序不可随意调整
     PWM_Values_Init(p);
@@ -241,6 +273,158 @@ static inline float SMC_Clamp(float value, float minValue, float maxValue)
     if (value > maxValue)       return maxValue;
     else if (value < minValue)  return minValue;
     else                        return value;
+}
+
+//=================================================================================================
+// Feedforward helpers
+//=================================================================================================
+#pragma CODE_SECTION(Feedforward_UpdateBlend, ".TI.ramfunc")
+static float Feedforward_UpdateBlend(float blend, float blendTime, float Ts, Uint16 enable)
+{
+    float step;
+
+    if ((blendTime <= 0.0f) || (Ts <= 0.0f))
+    {
+        return (enable != 0U) ? 1.0f : 0.0f;
+    }
+
+    step = SMC_Clamp(Ts / blendTime, 0.0f, 1.0f);
+    if (enable != 0U)
+    {
+        blend += step;
+    }
+    else
+    {
+        blend -= step;
+    }
+
+    return SMC_Clamp(blend, 0.0f, 1.0f);
+}
+
+#pragma CODE_SECTION(Vin_Feedforward_Reset, ".TI.ramfunc")
+static void Vin_Feedforward_Reset(BoostController *p)
+{
+    p->ctr.DutyFF = 0.0f;
+    p->ctr.VinFFBlend = 0.0f;
+    p->flag.VinFeedforwardActive = 0U;
+}
+
+#pragma CODE_SECTION(Iout_Feedforward_Reset, ".TI.ramfunc")
+static void Iout_Feedforward_Reset(BoostController *p)
+{
+    p->ctr.IRefFF = 0.0f;
+    p->ctr.IoutFFBlend = 0.0f;
+    p->flag.IoutFeedforwardActive = 0U;
+}
+
+#pragma CODE_SECTION(Feedforward_Reset, ".TI.ramfunc")
+static void Feedforward_Reset(BoostController *p)
+{
+    Vin_Feedforward_Reset(p);
+    Iout_Feedforward_Reset(p);
+    p->ctr.DutyFeedback = 0.0f;
+    p->ctr.IRefFeedback = 0.0f;
+}
+
+/**
+ * @brief  Run one PI step with temporary output limits.
+ * @note   The configured PI limits are restored before returning.
+ */
+#pragma CODE_SECTION(PI_ComputeIncremental_AntiWindupLimited, ".TI.ramfunc")
+static float PI_ComputeIncremental_AntiWindupLimited(PIController *pi,
+                                                      float ref,
+                                                      float fbk,
+                                                      float outMin,
+                                                      float outMax)
+{
+    float configuredOutMin = pi->OutMin;
+    float configuredOutMax = pi->OutMax;
+    float result;
+
+    if (outMin > outMax)
+    {
+        outMin = outMax;
+    }
+
+    pi->OutMin = outMin;
+    pi->OutMax = outMax;
+    result = PI_ComputeIncremental_AntiWindup(pi, ref, fbk);
+    pi->OutMin = configuredOutMin;
+    pi->OutMax = configuredOutMax;
+
+    return result;
+}
+
+/**
+ * @brief  Compute and blend Vin feedforward duty: Dff = Kff * (1 - Vin/Vout).
+ */
+#pragma CODE_SECTION(Vin_Feedforward_Compute, ".TI.ramfunc")
+static float Vin_Feedforward_Compute(BoostController *p)
+{
+    float dutyCalculated;
+    Uint16 enable;
+    Uint16 modeAllowed;
+
+    modeAllowed = (Uint16)((p->flag.CtrlMode == CTRL_MODE_SINGLE_LOOP) ||
+                           (p->flag.CtrlMode == CTRL_MODE_DUAL_LOOP));
+
+    if ((p->flag.StateM != Run) ||
+        (modeAllowed == 0U) ||
+        (p->flag.InnerLoopMode != INNER_LOOP_PI) ||
+        (p->adc.Vin <= p->ctr.VinFFMin) ||
+        (p->adc.Vout <= p->ctr.VoutFFMin) ||
+        (p->adc.Vin >= p->adc.Vout))
+    {
+        Vin_Feedforward_Reset(p);
+        return 0.0f;
+    }
+
+    dutyCalculated = p->ctr.VinFFGain * (1.0f - p->adc.Vin / p->adc.Vout);
+    dutyCalculated = SMC_Clamp(dutyCalculated, 0.0f, p->ctr.MAX_Duty);
+    enable = (p->flag.VinFeedforwardEnable != 0U) ? 1U : 0U;
+    p->ctr.VinFFBlend = Feedforward_UpdateBlend(p->ctr.VinFFBlend,
+                                                p->ctr.VinFFBlendTime,
+                                                p->pwm.Ts,
+                                                enable);
+    p->ctr.DutyFF = p->ctr.VinFFBlend * dutyCalculated;
+    p->flag.VinFeedforwardActive = (p->ctr.DutyFF > 0.0f) ? 1U : 0U;
+
+    return p->ctr.DutyFF;
+}
+
+/**
+ * @brief  Compute and blend Iout feedforward: ILff = Kff * Vout * Iout / Vin.
+ */
+#pragma CODE_SECTION(Iout_Feedforward_Compute, ".TI.ramfunc")
+static float Iout_Feedforward_Compute(BoostController *p)
+{
+    float currentCalculated;
+    Uint16 enable;
+
+    if ((p->flag.StateM != Run) ||
+        (p->flag.CtrlMode != CTRL_MODE_DUAL_LOOP) ||
+        (p->flag.OuterLoopMode != OUTER_LOOP_PI) ||
+        (p->adc.Vin <= p->ctr.VinFFMin) ||
+        (p->adc.Vout <= p->ctr.VoutFFMin) ||
+        (p->adc.Iout <= p->ctr.IoutFFMin))
+    {
+        Iout_Feedforward_Reset(p);
+        return 0.0f;
+    }
+
+    currentCalculated = p->ctr.IoutFFGain * p->adc.Vout * p->adc.Iout / p->adc.Vin;
+    currentCalculated = SMC_Clamp(currentCalculated,
+                                  p->ctr.V_Loop.OutMin,
+                                  p->ctr.V_Loop.OutMax);
+    enable = (p->flag.IoutFeedforwardEnable != 0U) ? 1U : 0U;
+    p->ctr.IoutFFBlend = Feedforward_UpdateBlend(p->ctr.IoutFFBlend,
+                                                 p->ctr.IoutFFBlendTime,
+                                                 p->pwm.Ts,
+                                                 enable);
+    p->ctr.IRefFF = p->ctr.IoutFFBlend * currentCalculated;
+    p->flag.IoutFeedforwardActive = (p->ctr.IRefFF > 0.0f) ? 1U : 0U;
+
+    return p->ctr.IRefFF;
 }
 
 //=================================================================================================
@@ -589,14 +773,32 @@ void Control_Loop_Compute(BoostController *p)
     {
         case CTRL_MODE_OPEN_LOOP:
             p->ctr.VoltageLoopCounter = 0U;
+            Feedforward_Reset(p);
             break;
 
         case CTRL_MODE_SINGLE_LOOP:
             p->ctr.VoltageLoopCounter = 0U;
+            Iout_Feedforward_Reset(p);
+            p->ctr.IRefFeedback = 0.0f;
             if (p->flag.InnerLoopMode == INNER_LOOP_PI)
-                p->ctr.u = PI_ComputeIncremental_AntiWindup(&p->ctr.I_Loop, p->ctr.I_Ref, p->adc.IL);
+            {
+                p->ctr.DutyFF = Vin_Feedforward_Compute(p);
+                p->ctr.DutyFeedback = PI_ComputeIncremental_AntiWindupLimited(
+                    &p->ctr.I_Loop,
+                    p->ctr.I_Ref,
+                    p->adc.IL,
+                    p->ctr.MIN_Duty - p->ctr.DutyFF,
+                    p->ctr.MAX_Duty - p->ctr.DutyFF);
+                p->ctr.u = SMC_Clamp(p->ctr.DutyFeedback + p->ctr.DutyFF,
+                                     p->ctr.MIN_Duty,
+                                     p->ctr.MAX_Duty);
+            }
             else
+            {
+                Vin_Feedforward_Reset(p);
+                p->ctr.DutyFeedback = 0.0f;
                 p->ctr.u = SMC_Compute(&p->ctr.I_SMC_Loop, p->ctr.I_Ref, p->adc.IL, p->adc.Vin, p->adc.Vout);
+            }
             break;
 
         case CTRL_MODE_DUAL_LOOP:
@@ -604,10 +806,21 @@ void Control_Loop_Compute(BoostController *p)
             if (p->flag.OuterLoopMode == OUTER_LOOP_PI)
             {
                 p->ctr.VoltageLoopCounter = 0U;
-                p->ctr.I_Ref = PI_ComputeIncremental_AntiWindup(&p->ctr.V_Loop, p->ctr.V_Ref, p->adc.Vout);
+                p->ctr.IRefFF = Iout_Feedforward_Compute(p);
+                p->ctr.IRefFeedback = PI_ComputeIncremental_AntiWindupLimited(
+                    &p->ctr.V_Loop,
+                    p->ctr.V_Ref,
+                    p->adc.Vout,
+                    p->ctr.V_Loop.OutMin - p->ctr.IRefFF,
+                    p->ctr.V_Loop.OutMax - p->ctr.IRefFF);
+                p->ctr.I_Ref = SMC_Clamp(p->ctr.IRefFeedback + p->ctr.IRefFF,
+                                         p->ctr.V_Loop.OutMin,
+                                         p->ctr.V_Loop.OutMax);
             }
             else
             {
+                Iout_Feedforward_Reset(p);
+                p->ctr.IRefFeedback = 0.0f;
                 if (p->ctr.VoltageLoopDivider == 0U)
                 {
                     p->ctr.VoltageLoopDivider = 1U;
@@ -629,9 +842,24 @@ void Control_Loop_Compute(BoostController *p)
             }
 
             if (p->flag.InnerLoopMode == INNER_LOOP_PI)
-                p->ctr.u = PI_ComputeIncremental_AntiWindup(&p->ctr.I_Loop, p->ctr.I_Ref, p->adc.IL);
+            {
+                p->ctr.DutyFF = Vin_Feedforward_Compute(p);
+                p->ctr.DutyFeedback = PI_ComputeIncremental_AntiWindupLimited(
+                    &p->ctr.I_Loop,
+                    p->ctr.I_Ref,
+                    p->adc.IL,
+                    p->ctr.MIN_Duty - p->ctr.DutyFF,
+                    p->ctr.MAX_Duty - p->ctr.DutyFF);
+                p->ctr.u = SMC_Clamp(p->ctr.DutyFeedback + p->ctr.DutyFF,
+                                     p->ctr.MIN_Duty,
+                                     p->ctr.MAX_Duty);
+            }
             else
+            {
+                Vin_Feedforward_Reset(p);
+                p->ctr.DutyFeedback = 0.0f;
                 p->ctr.u = SMC_Compute(&p->ctr.I_SMC_Loop, p->ctr.I_Ref, p->adc.IL, p->adc.Vin, p->adc.Vout);
+            }
             break;
     }
 }
@@ -878,6 +1106,7 @@ static Uint16 StateMRiseEnter(BoostController *p)
     PI_Reset(&p->ctr.I_Loop);
     SMC_Reset(&p->ctr.I_SMC_Loop);
     SMC_Reset(&p->ctr.V_SMC_Loop);
+    Feedforward_Reset(p);
     p->ctr.VoltageLoopCounter = 0U;
 
     // 先设置所有控制模式共用的安全初值
@@ -1039,6 +1268,7 @@ static void StateMRun(BoostController *p)
 static void StateMErr(BoostController *p)
 {
 //    LED1_OFF; LED2_OFF; LED3_OFF; LED4_OFF; LED5_ON; // 指示错误状态
+    Feedforward_Reset(p);
     PWM_Disable();
     // 在实际应用中，您可能会在此处添加故障处理逻辑，
     // 例如锁定故障、延迟后尝试重启等。
