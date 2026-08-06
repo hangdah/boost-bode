@@ -159,18 +159,16 @@ typedef struct
     float   u;                    // 最终控制量输出 (写入 PWM 比较器)
     float   V_Ref;               // 电压参考值
     float   I_Ref;               // 电流参考值 (电压外环输出 → 电流内环输入)
-    float   VinFFGain;            // Vin feedforward gain
-    float   IoutFFGain;           // Iout feedforward gain
-    float   DutyFF;               // Applied Vin feedforward duty
-    float   IRefFF;               // Applied Iout feedforward current reference
-    float   DutyFeedback;         // Inner PI feedback contribution
-    float   IRefFeedback;         // Outer PI feedback contribution
-    float   VinFFMin;             // Minimum valid Vin for feedforward
-    float   VRefFFMin;             // 前馈允许的最小电压参考值
-    float   VRefInv;               // 电压参考值倒数缓存
-    float   IoutFFMin;            // Iout noise floor for feedforward
-    Uint16  IoutFFCounter;        // 输出电流前馈更新计数器
-    Uint16  IoutFFDivider;        // 输出电流前馈更新分频系数
+    float   VinFF_Gain;           // 输入电压前馈增益
+    float   IoutFF_Gain;          // 输出电流前馈增益
+    float   Duty_FF;              // 输入电压前馈产生的占空比分量
+    float   IRef_FF;              // 输出电流前馈产生的电流参考分量
+    float   Duty_Feedback;        // 电流PI产生的占空比反馈分量
+    float   IRef_Feedback;        // 电压PI产生的电流参考反馈分量
+    float   VinFF_Min;            // 允许前馈计算的最小输入电压
+    float   VRefFF_Min;           // 允许前馈计算的最小电压参考值
+    float   VRef_Inv;             // 电压参考值倒数缓存，用于减少实时除法
+    float   IoutFF_Min;           // 输出电流前馈的最小有效电流
     float   MAX_Duty, MIN_Duty;  // 占空比限幅
     float   DeadTime;
     float   MAX_DeadTime, MIN_DeadTime;

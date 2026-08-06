@@ -17,6 +17,18 @@ Treat `600w_boost_spec.md` as the authoritative power-stage specification. The h
 
 Do not change PWM frequency, voltage targets, current limits, dead time, ADC calibration, protection thresholds, or controller gains without checking them against this baseline and the actual board. Keep hardware specifications distinct from the currently selected firmware mode.
 
+## Current Firmware Snapshot
+
+The current `Control_Init()` selection is dual-loop control with a PI voltage outer loop, a PI current inner loop, soft start enabled, and both feedforward paths enabled. The voltage reference ramps from 60 V to 75 V before entering `Run`.
+
+- Input-voltage feedforward: `Duty_FF = VinFF_Gain * (1 - Vin / V_Ref)`; the ISR uses cached `VRef_Inv` to replace the division with multiplication.
+- Output-current feedforward: `IRef_FF = IoutFF_Gain * V_Ref * Iout / Vin`; it is recomputed on every valid control call and has no independent divider.
+- Blend/ramp logic for feedforward has been removed. Disabling a feedforward path clears it immediately, so online switching may cause a step.
+- ePWM SOCA triggers SEQ1 once per 160 kHz PWM period, but `INT_MOD_SEQ1=1` requests an ADC interrupt after every two sequences. The control-call rate is therefore statically estimated at about 80 kHz and must be verified with GPIO timing.
+- The active SEQ1 processing path currently overrides calibrated samples with `IL=2.0`, `Vout=40.0`, `Vin=30.0`, and `Iout=1.5`. Treat this as a test-only configuration; do not run real closed-loop power tests until actual ADC assignments are restored and verified.
+
+Keep this snapshot synchronized with `README.md`, `CLAUDE.md`, `adc_isr.md`, and `FeedForward.md` whenever control, ADC, or feedforward behavior changes.
+
 ## Build, Test, and Development Commands
 
 - Import the repository in CCS with **File > Import > CCS Projects**, select the `Debug` or `Release` configuration, then use **Project > Build Project**.
@@ -27,12 +39,12 @@ The project expects TI C2000 Compiler `22.6.1.LTS`. Generated makefiles contain 
 
 ## Coding Style & Naming Conventions
 
-Follow the existing embedded-C style: four-space indentation, braces on the next line for functions, and one hardware responsibility per module. Preserve established names and TI types such as `Uint16`. Public peripheral APIs use module-oriented names (`ADC_Init`, `EPWM1_Init`); internal state should remain `static` where possible. Match each new `APP/foo.c` with `APP/APP_Libraries/foo.h` and an uppercase include guard. Keep register writes localized and pair protected-register access with `EALLOW`/`EDIS`. Avoid broad formatting changes and add new comments in English.
+Follow the existing embedded-C style: four-space indentation, braces on the next line for functions, and one hardware responsibility per module. Preserve established names and TI types such as `Uint16`. Public peripheral APIs use module-oriented names (`ADC_Init`, `EPWM1_Init`); internal state should remain `static` where possible. Match each new `APP/foo.c` with `APP/APP_Libraries/foo.h` and an uppercase include guard. Keep register writes localized and pair protected-register access with `EALLOW`/`EDIS`. Avoid broad formatting changes. For control fields, follow the existing signal/property underscore style such as `Vout_Gain`, `VinFF_Gain`, `Duty_FF`, and `IRef_Feedback`. Preserve the surrounding comment language; new control and feedforward comments should be clear Chinese unless the user requests otherwise.
 
 ## Testing Guidelines
 
-No automated test framework or coverage target is present. At minimum, build without new compiler or linker diagnostics. For control, ADC, PWM, timer, or interrupt changes, load the `.out` file through CCS and document bench checks: target revision, the applied input within the 30-60 V range, observed 160 kHz PWM frequency and duty cycle, 75 V output target where applicable, ADC readings, and trip-zone behavior. Begin testing with PWM output disabled and current-limited power; do not start a 600 W power test until sensing, dead time, and protection paths have been verified at low energy.
+No automated test framework or coverage target is present. At minimum, build without new compiler or linker diagnostics. For control, ADC, PWM, timer, interrupt, or feedforward changes, load the `.out` file through CCS and document bench checks: target revision, the applied input within the 30-60 V range, observed 160 kHz PWM frequency and duty cycle, measured ADC ISR/control-call frequency, 75 V output target where applicable, actual ADC readings, feedforward components, and trip-zone behavior. Confirm that fixed SEQ1 test overrides have been removed before closed-loop hardware testing. Begin with PWM output disabled and current-limited power; do not start a 600 W test until sensing, dead time, protection paths, and ISR timing have been verified at low energy.
 
 ## Commit & Pull Request Guidelines
 
-No Git history is available in this checkout, so use concise imperative commits, for example `Fix EPWM SOCB trigger selection`. Keep commits scoped to one behavior. Pull requests should describe the control or peripheral impact, list changed modules, include build and hardware-test results, and call out modifications to linker, target, register, interrupt, ADC, or PWM configuration. Attach scope captures or CCS screenshots when waveform or timing behavior changes.
+Use concise imperative commits, for example `Fix EPWM SOCB trigger selection`. Keep commits scoped to one behavior. Pull requests should describe the control or peripheral impact, list changed modules, include build and hardware-test results, and call out modifications to linker, target, register, interrupt, ADC, PWM, or feedforward configuration. Attach scope captures or CCS screenshots when waveform or timing behavior changes.

@@ -40,7 +40,7 @@ void ADC_Init(void)
     // 4. 设置转换模式
     AdcRegs.ADCTRL1.bit.SEQ_CASC    = 0;    // 0: 双排序器模式，SEQ1和SEQ2独立运行; 1：级联模式，SEQ1和SEQ2组成一个16状态排序器
     AdcRegs.ADCTRL1.bit.CONT_RUN    = 0;    // Continuous Run。0 = 单次运行模式。ADC排序器只在收到触发信号时运行一次。1 = 连续运行模式。ADC排序器完成一次转换后会立即自动开始下一次，忽略触发信号。
-    AdcRegs.ADCTRL1.bit.ACQ_PS      = 1;    // Acquisition (Sample) Window Prescaler。采样时间 = (ACQ_PS + 1) * ADCCLK周期。
+    AdcRegs.ADCTRL1.bit.ACQ_PS      = 5;    // Acquisition (Sample) Window Prescaler。采样时间 = (ACQ_PS + 1) * ADCCLK周期。
     AdcRegs.ADCTRL3.bit.SMODE_SEL   = 1;    // 0 = 顺序采样模式 (Sequential Sampling Mode)。1 = 同步采样模式 (Simultaneous Sampling Mode)
 
     // 5. 配置 SEQ1 (由 ePWM_SOCA 触发)
