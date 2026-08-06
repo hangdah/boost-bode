@@ -48,8 +48,8 @@ static void SwOVP(BoostController *p);
 static void SwUVP(BoostController *p);
 static void ValInit(BoostController *p);
 static inline float SMC_sat(float x);
-static inline float SMC_Clamp(float value, float minValue, float maxValue);
-static float Feedforward_UpdateBlend(float blend, float blendTime, float Ts, Uint16 enable);
+static inline float Control_Clamp(float value, float minValue, float maxValue);
+static void Feedforward_UpdateVRefCache(BoostController *p);
 static void Vin_Feedforward_Reset(BoostController *p);
 static void Iout_Feedforward_Reset(BoostController *p);
 static void Feedforward_Reset(BoostController *p);
@@ -202,13 +202,13 @@ void Control_Init(BoostController *p)
     // 电压外环模式: OUTER_LOOP_PI 或 OUTER_LOOP_SMC
     p->flag.OuterLoopMode = OUTER_LOOP_PI;
     // 控制模式: CTRL_MODE_DUAL_LOOP / CTRL_MODE_SINGLE_LOOP / CTRL_MODE_OPEN_LOOP
-    p->flag.CtrlMode      = CTRL_MODE_OPEN_LOOP;
+    p->flag.CtrlMode      = CTRL_MODE_DUAL_LOOP;
     // 软启动开关: SOFTSTART_ENABLE 或 SOFTSTART_DISABLE
     p->flag.SoftStartEn   = SOFTSTART_ENABLE;
 
-    // Feedforward switches are runtime variables and default to disabled.
-    p->flag.VinFeedforwardEnable  = 0U;
-    p->flag.IoutFeedforwardEnable = 0U;
+    // 前馈使能为运行时配置，有效状态仅在前馈实际参与控制时置位。
+    p->flag.VinFeedforwardEnable  = 1U;
+    p->flag.IoutFeedforwardEnable = 1U;
     p->flag.VinFeedforwardActive  = 0U;
     p->flag.IoutFeedforwardActive = 0U;
 
@@ -228,21 +228,20 @@ void Control_Init(BoostController *p)
     p->ctr.u        = 0.0f;
     p->ctr.MAX_Duty = 0.7f;
     p->ctr.MIN_Duty = 0.1f;
-
-    // Feedforward parameters for the current 30-60V / 75V power stage.
+    // 当前30-60V输入、75V参考值功率级的前馈参数。
     p->ctr.VinFFGain       = 1.0f;
-    p->ctr.IoutFFGain      = 1.0f;
+    p->ctr.IoutFFGain      = 0.5f;
     p->ctr.VinFFMin        = 20.0f;
-    p->ctr.VoutFFMin       = 30.0f;
+    p->ctr.VRefFFMin       = 30.0f;
+    p->ctr.VRefInv         = 0.0f;
     p->ctr.IoutFFMin       = 0.1f;
-    p->ctr.VinFFBlendTime  = 0.020f;
-    p->ctr.IoutFFBlendTime = 0.020f;
     p->ctr.DutyFF          = 0.0f;
     p->ctr.IRefFF          = 0.0f;
     p->ctr.DutyFeedback    = 0.0f;
     p->ctr.IRefFeedback    = 0.0f;
-    p->ctr.VinFFBlend      = 0.0f;
-    p->ctr.IoutFFBlend     = 0.0f;
+    p->ctr.IoutFFCounter   = 0U;
+    p->ctr.IoutFFDivider   = 1U;
+    Feedforward_UpdateVRefCache(p);
 
     // 控制器参数初始化，调用顺序不可随意调整
     PWM_Values_Init(p);
@@ -268,7 +267,10 @@ static inline float SMC_sat(float x)
     else                return x;
 }
 
-static inline float SMC_Clamp(float value, float minValue, float maxValue)
+/**
+ * @brief  将输入值限制在指定的上下限范围内。
+ */
+static inline float Control_Clamp(float value, float minValue, float maxValue)
 {
     if (value > maxValue)       return maxValue;
     else if (value < minValue)  return minValue;
@@ -276,47 +278,49 @@ static inline float SMC_Clamp(float value, float minValue, float maxValue)
 }
 
 //=================================================================================================
-// Feedforward helpers
+// 前馈辅助函数
 //=================================================================================================
-#pragma CODE_SECTION(Feedforward_UpdateBlend, ".TI.ramfunc")
-static float Feedforward_UpdateBlend(float blend, float blendTime, float Ts, Uint16 enable)
+/**
+ * @brief     更新电压参考值倒数缓存。
+ * @details   除法仅在参考值变化的低速路径执行，输入电压前馈实时计算使用乘法。
+ */
+#pragma CODE_SECTION(Feedforward_UpdateVRefCache, ".TI.ramfunc")
+static void Feedforward_UpdateVRefCache(BoostController *p)
 {
-    float step;
-
-    if ((blendTime <= 0.0f) || (Ts <= 0.0f))
+    if (p->ctr.V_Ref > p->ctr.VRefFFMin)
     {
-        return (enable != 0U) ? 1.0f : 0.0f;
-    }
-
-    step = SMC_Clamp(Ts / blendTime, 0.0f, 1.0f);
-    if (enable != 0U)
-    {
-        blend += step;
+        p->ctr.VRefInv = 1.0f / p->ctr.V_Ref;
     }
     else
     {
-        blend -= step;
+        p->ctr.VRefInv = 0.0f;
     }
-
-    return SMC_Clamp(blend, 0.0f, 1.0f);
 }
 
+/**
+ * @brief  清零输入电压前馈占空比及有效状态标志。
+ */
 #pragma CODE_SECTION(Vin_Feedforward_Reset, ".TI.ramfunc")
 static void Vin_Feedforward_Reset(BoostController *p)
 {
     p->ctr.DutyFF = 0.0f;
-    p->ctr.VinFFBlend = 0.0f;
     p->flag.VinFeedforwardActive = 0U;
 }
 
+/**
+ * @brief  清零输出电流前馈参考值、分频计数器及有效状态标志。
+ */
 #pragma CODE_SECTION(Iout_Feedforward_Reset, ".TI.ramfunc")
 static void Iout_Feedforward_Reset(BoostController *p)
 {
     p->ctr.IRefFF = 0.0f;
-    p->ctr.IoutFFBlend = 0.0f;
+    p->ctr.IoutFFCounter = 0U;
     p->flag.IoutFeedforwardActive = 0U;
 }
 
+/**
+ * @brief  复位两路前馈状态及对应的反馈控制分量。
+ */
 #pragma CODE_SECTION(Feedforward_Reset, ".TI.ramfunc")
 static void Feedforward_Reset(BoostController *p)
 {
@@ -327,8 +331,10 @@ static void Feedforward_Reset(BoostController *p)
 }
 
 /**
- * @brief  Run one PI step with temporary output limits.
- * @note   The configured PI limits are restored before returning.
+ * @brief     使用临时输出限幅执行一次增量式抗饱和PI计算。
+ * @details   前馈量与PI输出叠加时，通过临时调整PI输出范围，为前馈分量预留空间，
+ *            从而保证合成结果不越界，并减少积分饱和。
+ * @note      计算完成后恢复PI控制器原有的输出上下限。
  */
 #pragma CODE_SECTION(PI_ComputeIncremental_AntiWindupLimited, ".TI.ramfunc")
 static float PI_ComputeIncremental_AntiWindupLimited(PIController *pi,
@@ -356,72 +362,88 @@ static float PI_ComputeIncremental_AntiWindupLimited(PIController *pi,
 }
 
 /**
- * @brief  Compute and blend Vin feedforward duty: Dff = Kff * (1 - Vin/Vout).
+ * @brief     计算输入电压前馈占空比。
+ * @details   使用控制框图关系 Dff = Kff * (1 - Vin/V_Ref) 计算前馈量。
+ *            V_Ref的倒数由低速路径缓存，实时计算中不执行变量除法。
+ * @return    实际参与占空比合成的输入电压前馈量。
  */
 #pragma CODE_SECTION(Vin_Feedforward_Compute, ".TI.ramfunc")
 static float Vin_Feedforward_Compute(BoostController *p)
 {
     float dutyCalculated;
-    Uint16 enable;
     Uint16 modeAllowed;
 
+    // 输入电压前馈仅允许用于单电流环或电压电流双环模式。
     modeAllowed = (Uint16)((p->flag.CtrlMode == CTRL_MODE_SINGLE_LOOP) ||
                            (p->flag.CtrlMode == CTRL_MODE_DUAL_LOOP));
 
-    if ((p->flag.StateM != Run) ||
+    // 状态、控制模式或采样值无效时，禁止使用前馈并清除历史状态。
+    if ((p->flag.VinFeedforwardEnable == 0U) ||
+        (p->flag.StateM != Run) ||
         (modeAllowed == 0U) ||
         (p->flag.InnerLoopMode != INNER_LOOP_PI) ||
         (p->adc.Vin <= p->ctr.VinFFMin) ||
-        (p->adc.Vout <= p->ctr.VoutFFMin) ||
-        (p->adc.Vin >= p->adc.Vout))
+        (p->ctr.V_Ref <= p->ctr.VRefFFMin) ||
+        (p->adc.Vin >= p->ctr.V_Ref))
     {
         Vin_Feedforward_Reset(p);
         return 0.0f;
     }
 
-    dutyCalculated = p->ctr.VinFFGain * (1.0f - p->adc.Vin / p->adc.Vout);
-    dutyCalculated = SMC_Clamp(dutyCalculated, 0.0f, p->ctr.MAX_Duty);
-    enable = (p->flag.VinFeedforwardEnable != 0U) ? 1U : 0U;
-    p->ctr.VinFFBlend = Feedforward_UpdateBlend(p->ctr.VinFFBlend,
-                                                p->ctr.VinFFBlendTime,
-                                                p->pwm.Ts,
-                                                enable);
-    p->ctr.DutyFF = p->ctr.VinFFBlend * dutyCalculated;
+    // 计算理想Boost占空比前馈，并限制在系统允许的占空比范围内。
+    dutyCalculated = p->ctr.VinFFGain *
+                     (1.0f - p->adc.Vin * p->ctr.VRefInv);
+    p->ctr.DutyFF = Control_Clamp(dutyCalculated, 0.0f, p->ctr.MAX_Duty);
     p->flag.VinFeedforwardActive = (p->ctr.DutyFF > 0.0f) ? 1U : 0U;
 
     return p->ctr.DutyFF;
 }
 
 /**
- * @brief  Compute and blend Iout feedforward: ILff = Kff * Vout * Iout / Vin.
+ * @brief     计算输出电流前馈参考值。
+ * @details   根据控制框图关系 ILff = Kff * V_Ref * Iout / Vin，将负载电流
+ *            换算为输入侧电感电流参考。仅用于双环且电压外环为PI的运行状态；
+ *            采样或模式无效时立即复位，变量除法按独立分频系数更新。
+ * @return    实际与电压PI输出叠加的电感电流前馈参考值。
  */
 #pragma CODE_SECTION(Iout_Feedforward_Compute, ".TI.ramfunc")
 static float Iout_Feedforward_Compute(BoostController *p)
 {
     float currentCalculated;
-    Uint16 enable;
 
-    if ((p->flag.StateM != Run) ||
+    // 仅在双环电压PI路径及相关采样值有效时允许输出电流前馈。
+    if ((p->flag.IoutFeedforwardEnable == 0U) ||
+        (p->flag.StateM != Run) ||
         (p->flag.CtrlMode != CTRL_MODE_DUAL_LOOP) ||
         (p->flag.OuterLoopMode != OUTER_LOOP_PI) ||
         (p->adc.Vin <= p->ctr.VinFFMin) ||
-        (p->adc.Vout <= p->ctr.VoutFFMin) ||
+        (p->ctr.V_Ref <= p->ctr.VRefFFMin) ||
         (p->adc.Iout <= p->ctr.IoutFFMin))
     {
         Iout_Feedforward_Reset(p);
         return 0.0f;
     }
 
-    currentCalculated = p->ctr.IoutFFGain * p->adc.Vout * p->adc.Iout / p->adc.Vin;
-    currentCalculated = SMC_Clamp(currentCalculated,
-                                  p->ctr.V_Loop.OutMin,
-                                  p->ctr.V_Loop.OutMax);
-    enable = (p->flag.IoutFeedforwardEnable != 0U) ? 1U : 0U;
-    p->ctr.IoutFFBlend = Feedforward_UpdateBlend(p->ctr.IoutFFBlend,
-                                                 p->ctr.IoutFFBlendTime,
-                                                 p->pwm.Ts,
-                                                 enable);
-    p->ctr.IRefFF = p->ctr.IoutFFBlend * currentCalculated;
+    // 计数器为0时更新一次前馈，复位后的第一次有效调用会立即计算。
+    if (p->ctr.IoutFFCounter == 0U)
+    {
+        currentCalculated = p->ctr.IoutFFGain *
+                            p->ctr.V_Ref *
+                            p->adc.Iout /
+                            p->adc.Vin;
+        p->ctr.IRefFF = Control_Clamp(currentCalculated,
+                                      p->ctr.V_Loop.OutMin,
+                                      p->ctr.V_Loop.OutMax);
+
+        if (p->ctr.IoutFFDivider > 1U)
+        {
+            p->ctr.IoutFFCounter = p->ctr.IoutFFDivider - 1U;
+        }
+    }
+    else
+    {
+        p->ctr.IoutFFCounter--;
+    }
     p->flag.IoutFeedforwardActive = (p->ctr.IRefFF > 0.0f) ? 1U : 0U;
 
     return p->ctr.IRefFF;
@@ -540,7 +562,7 @@ float SMC_Compute(SMController *smc, float IL_ref, float IL, float Vin, float Vo
     smc->RawOut = smc->D_eq + smc->U_sw;
 
     // 步骤4: 输出限幅
-    result = SMC_Clamp(smc->RawOut, smc->OutMin, smc->OutMax);
+    result = Control_Clamp(smc->RawOut, smc->OutMin, smc->OutMax);
 
     smc->Out = result;
     return result;
@@ -551,8 +573,9 @@ float SMC_Compute(SMController *smc, float IL_ref, float IL, float Vin, float Vo
 //=================================================================================================
 /**
  * @brief     计算Boost电压外环SMC，输出电感电流参考I_Ref。
- * @details   使用上一控制周期Duty和p->adc.Iout。当前Iout尚未接入实际采样，
- *            因此该控制器默认不启用，参数仅用于低功率初步验证。
+ * @details   根据输出电压误差及其积分构造滑模面，结合输出电流、上一控制周期
+ *            占空比和输出电容计算等效电感电流，并叠加切换控制量。
+ *            输出经过限幅和抗积分饱和处理，作为电流内环参考值。
  */
 #pragma CODE_SECTION(VoltageSMC_Compute, ".TI.ramfunc")
 static float VoltageSMC_Compute(SMController *smc,
@@ -569,29 +592,33 @@ static float VoltageSMC_Compute(SMController *smc,
     float phi;
     float controlGain;
 
+    // 参数无效时保持上一次输出，避免错误更新控制器内部状态。
     if ((Cout <= 0.0f) || (Ts <= 0.0f))
     {
         return smc->Out;
     }
 
+    // 对电压误差积分并限幅，随后构造积分滑模面。
     error = Vref - Vout;
     oldIntegral = smc->Integral;
     smc->Integral += error * Ts;
-    smc->Integral = SMC_Clamp(smc->Integral,
+    smc->Integral = Control_Clamp(smc->Integral,
                               smc->IntegralMin,
                               smc->IntegralMax);
 
     smc->S = error + smc->Lambda * smc->Integral;
 
+    // 限制1-D的最小值，避免等效控制计算出现过大的除法增益。
     oneMinusDuty = 1.0f - Duty;
-    oneMinusDuty = SMC_Clamp(oneMinusDuty, 0.05f, 1.0f);
+    oneMinusDuty = Control_Clamp(oneMinusDuty, 0.05f, 1.0f);
 
+    // 合成负载相关的等效电流与滑模切换控制量，并限制I_Ref范围。
     smc->D_eq = (Iout + Cout * smc->Lambda * error) / oneMinusDuty;
     controlGain = Cout / oneMinusDuty;
     phi = (smc->Phi > 1.0e-6f) ? smc->Phi : 1.0e-6f;
     smc->U_sw = controlGain * smc->K * SMC_sat(smc->S / phi);
     smc->RawOut = smc->D_eq + smc->U_sw;
-    smc->Out = SMC_Clamp(smc->RawOut, smc->OutMin, smc->OutMax);
+    smc->Out = Control_Clamp(smc->RawOut, smc->OutMin, smc->OutMax);
 
     // 输出饱和且误差仍推动积分向饱和方向发展时，撤销本次积分
     if (((smc->RawOut > smc->OutMax) && (error > 0.0f)) ||
@@ -601,7 +628,7 @@ static float VoltageSMC_Compute(SMController *smc,
         smc->S = error + smc->Lambda * smc->Integral;
         smc->U_sw = controlGain * smc->K * SMC_sat(smc->S / phi);
         smc->RawOut = smc->D_eq + smc->U_sw;
-        smc->Out = SMC_Clamp(smc->RawOut, smc->OutMin, smc->OutMax);
+        smc->Out = Control_Clamp(smc->RawOut, smc->OutMin, smc->OutMax);
     }
 
     return smc->Out;
@@ -620,7 +647,7 @@ void PWM_Values_Init(BoostController *p)
 {
     p->pwm.CPU_Freq = 150000000.0f;
     p->pwm.PWM_Freq = 160000.0f;
-    p->pwm.Ts = 1.0f / p->pwm.PWM_Freq;
+    p->pwm.Ts = 2.0f / p->pwm.PWM_Freq;
     p->pwm.Duty = p->ctr.MIN_Duty; // 以最小占空比启动
     // 为增减计数模式计算TBPRD: F_cpu / (2 * F_pwm)
     p->pwm.TBPRD = p->pwm.CPU_Freq/(2.0f * p->pwm.PWM_Freq);
@@ -681,16 +708,20 @@ void Process_Valley_Samples(BoostController *p)
 
     // 滤波和单位转换后存入全局变量
     TempIL_ = (Raw_Result_0 * ADC_Transform) * IIR_ALPHA + (1.0f - IIR_ALPHA) * TempIL_;
-    p->adc.IL = p->adc.IL_Gain * TempIL_ + p->adc.IL_Offset;
+//    p->adc.IL = p->adc.IL_Gain * TempIL_ + p->adc.IL_Offset;
+    p->adc.IL = 2.0f;
 
     TempVo_ = (Raw_Result_1 * ADC_Transform) * IIR_ALPHA + (1.0f - IIR_ALPHA) * TempVo_;
-    p->adc.Vout = p->adc.Vout_Gain * TempVo_ + p->adc.Vout_Offset;
+//    p->adc.Vout = p->adc.Vout_Gain * TempVo_ + p->adc.Vout_Offset;
+    p->adc.Vout = 40.0f;
 
     TempVi_ = (Raw_Result_2 * ADC_Transform) * IIR_ALPHA + (1.0f - IIR_ALPHA) * TempVi_;
-    p->adc.Vin = p->adc.Vin_Gain * TempVi_ + p->adc.Vin_Offset;
+//    p->adc.Vin = p->adc.Vin_Gain * TempVi_ + p->adc.Vin_Offset;
+    p->adc.Vin = 30.0f;
 
     TempIo_ = (Raw_Result_3 * ADC_Transform) * IIR_ALPHA + (1.0f - IIR_ALPHA) * TempIo_;
-    p->adc.Iout = p->adc.Iout_Gain * TempIo_ + p->adc.Iout_Offset;
+//    p->adc.Iout = p->adc.Iout_Gain * TempIo_ + p->adc.Iout_Offset;
+    p->adc.Iout = 1.5f;
 
 }
 
@@ -733,7 +764,7 @@ void Process_Peak_Samples(BoostController *p)
     p->adc.Vin = p->adc.Vin_Gain * TempVi_ + p->adc.Vin_Offset;
 
     TempIo_ = (Raw_Result_7 * ADC_Transform) * IIR_ALPHA + (1.0f - IIR_ALPHA) * TempIo_;
-    p->adc.Iout = p->adc.Vout_Gain * TempIo_ + p->adc.Vout_Offset;
+    p->adc.Iout = p->adc.Iout_Gain * TempIo_ + p->adc.Iout_Offset;
 
 }
 
@@ -769,19 +800,24 @@ void Adc_Sample_Process(BoostController *p)
 #pragma CODE_SECTION(Control_Loop_Compute, ".TI.ramfunc")
 void Control_Loop_Compute(BoostController *p)
 {
+    // 根据状态机设置选择开环、单环或双环控制路径。
     switch (p->flag.CtrlMode)
     {
         case CTRL_MODE_OPEN_LOOP:
+            // 开环占空比由状态机设置，此处仅清除可能残留的闭环状态。
             p->ctr.VoltageLoopCounter = 0U;
             Feedforward_Reset(p);
             break;
 
         case CTRL_MODE_SINGLE_LOOP:
+            // 单环模式的I_Ref由状态机给定，不执行电压外环计算。
             p->ctr.VoltageLoopCounter = 0U;
             Iout_Feedforward_Reset(p);
             p->ctr.IRefFeedback = 0.0f;
             if (p->flag.InnerLoopMode == INNER_LOOP_PI)
             {
+                // 将输入电压前馈与电流PI输出叠加。PI限幅减去DutyFF，
+                // 可保证合成占空比不越界，同时抑制积分饱和。
                 p->ctr.DutyFF = Vin_Feedforward_Compute(p);
                 p->ctr.DutyFeedback = PI_ComputeIncremental_AntiWindupLimited(
                     &p->ctr.I_Loop,
@@ -789,12 +825,13 @@ void Control_Loop_Compute(BoostController *p)
                     p->adc.IL,
                     p->ctr.MIN_Duty - p->ctr.DutyFF,
                     p->ctr.MAX_Duty - p->ctr.DutyFF);
-                p->ctr.u = SMC_Clamp(p->ctr.DutyFeedback + p->ctr.DutyFF,
+                p->ctr.u = Control_Clamp(p->ctr.DutyFeedback + p->ctr.DutyFF,
                                      p->ctr.MIN_Duty,
                                      p->ctr.MAX_Duty);
             }
             else
             {
+                // 电流SMC内部已使用Vin和Vout计算等效占空比，不再叠加输入电压前馈。
                 Vin_Feedforward_Reset(p);
                 p->ctr.DutyFeedback = 0.0f;
                 p->ctr.u = SMC_Compute(&p->ctr.I_SMC_Loop, p->ctr.I_Ref, p->adc.IL, p->adc.Vin, p->adc.Vout);
@@ -803,9 +840,12 @@ void Control_Loop_Compute(BoostController *p)
 
         case CTRL_MODE_DUAL_LOOP:
         default:
+            // 双环模式先由电压外环生成电流内环所需的I_Ref。
             if (p->flag.OuterLoopMode == OUTER_LOOP_PI)
             {
                 p->ctr.VoltageLoopCounter = 0U;
+                // 将输出电流前馈与电压PI输出叠加。PI限幅减去IRefFF，
+                // 使最终I_Ref保持在电压外环允许范围内。
                 p->ctr.IRefFF = Iout_Feedforward_Compute(p);
                 p->ctr.IRefFeedback = PI_ComputeIncremental_AntiWindupLimited(
                     &p->ctr.V_Loop,
@@ -813,14 +853,16 @@ void Control_Loop_Compute(BoostController *p)
                     p->adc.Vout,
                     p->ctr.V_Loop.OutMin - p->ctr.IRefFF,
                     p->ctr.V_Loop.OutMax - p->ctr.IRefFF);
-                p->ctr.I_Ref = SMC_Clamp(p->ctr.IRefFeedback + p->ctr.IRefFF,
+                p->ctr.I_Ref = Control_Clamp(p->ctr.IRefFeedback + p->ctr.IRefFF,
                                          p->ctr.V_Loop.OutMin,
                                          p->ctr.V_Loop.OutMax);
             }
             else
             {
+                // 电压SMC已包含负载电流项，并按照设定的分频系数运行。
                 Iout_Feedforward_Reset(p);
                 p->ctr.IRefFeedback = 0.0f;
+                // 防止分频系数为0导致外环无法按预期执行。
                 if (p->ctr.VoltageLoopDivider == 0U)
                 {
                     p->ctr.VoltageLoopDivider = 1U;
@@ -841,8 +883,10 @@ void Control_Loop_Compute(BoostController *p)
                 }
             }
 
+            // 电流内环在每次控制计算中运行，以保持快速电流响应。
             if (p->flag.InnerLoopMode == INNER_LOOP_PI)
             {
+                // 叠加输入电压前馈，并对最终占空比指令再次限幅。
                 p->ctr.DutyFF = Vin_Feedforward_Compute(p);
                 p->ctr.DutyFeedback = PI_ComputeIncremental_AntiWindupLimited(
                     &p->ctr.I_Loop,
@@ -850,12 +894,13 @@ void Control_Loop_Compute(BoostController *p)
                     p->adc.IL,
                     p->ctr.MIN_Duty - p->ctr.DutyFF,
                     p->ctr.MAX_Duty - p->ctr.DutyFF);
-                p->ctr.u = SMC_Clamp(p->ctr.DutyFeedback + p->ctr.DutyFF,
+                p->ctr.u = Control_Clamp(p->ctr.DutyFeedback + p->ctr.DutyFF,
                                      p->ctr.MIN_Duty,
                                      p->ctr.MAX_Duty);
             }
             else
             {
+                // 电流SMC内部已包含电压相关的等效控制项，避免重复加入同类前馈。
                 Vin_Feedforward_Reset(p);
                 p->ctr.DutyFeedback = 0.0f;
                 p->ctr.u = SMC_Compute(&p->ctr.I_SMC_Loop, p->ctr.I_Ref, p->adc.IL, p->adc.Vin, p->adc.Vout);
@@ -1111,6 +1156,7 @@ static Uint16 StateMRiseEnter(BoostController *p)
 
     // 先设置所有控制模式共用的安全初值
     p->ctr.V_Ref = RISE_V_REF_START;
+    Feedforward_UpdateVRefCache(p);
     p->ctr.I_Ref = 0.0f;
     p->ctr.u = p->ctr.MIN_Duty;
 
@@ -1149,6 +1195,7 @@ static Uint16 StateMRiseUpdate(BoostController *p, Uint16 rampEnabled)
     float *value;
     float target;
     float step;
+    Uint16 rampDone;
 
     // 根据控制模式选择需要调整的变量、目标值和步长
     switch (p->flag.CtrlMode)
@@ -1180,11 +1227,21 @@ static Uint16 StateMRiseUpdate(BoostController *p, Uint16 rampEnabled)
     if (rampEnabled == 0U)
     {
         *value = target;
-        return 1U;
+        rampDone = 1U;
+    }
+    else
+    {
+        // 启用软启动时按配置步长逐次逼近目标值
+        rampDone = StateMRiseRampToTarget(value, target, step);
     }
 
-    // 启用软启动时按配置步长逐次逼近目标值
-    return StateMRiseRampToTarget(value, target, step);
+    // 双环软启动修改V_Ref后同步刷新倒数缓存。
+    if (p->flag.CtrlMode == CTRL_MODE_DUAL_LOOP)
+    {
+        Feedforward_UpdateVRefCache(p);
+    }
+
+    return rampDone;
 }
 
 //=================================================================================================

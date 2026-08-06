@@ -84,8 +84,8 @@ void EPWM1_Init(Uint16 tbprd){
     //setup shadow register load on zero
     EPwm1Regs.CMPCTL.bit.SHDWAMODE = CC_SHADOW;     //影子装载模式
     EPwm1Regs.CMPCTL.bit.SHDWBMODE = CC_SHADOW;     //影子装载
-    EPwm1Regs.CMPCTL.bit.LOADAMODE = CC_CTR_ZERO_PRD;   //CTR = 0与CTR = PRD时装载
-    EPwm1Regs.CMPCTL.bit.LOADBMODE = CC_CTR_ZERO_PRD;   //CTR = 0与CTR = PRD时装载
+    EPwm1Regs.CMPCTL.bit.LOADAMODE = CC_CTR_ZERO;   //CTR = 0时装载
+    EPwm1Regs.CMPCTL.bit.LOADBMODE = CC_CTR_ZERO;   //CTR = 0时装载
 
     //初始化动作模块，AQ
     //set actions

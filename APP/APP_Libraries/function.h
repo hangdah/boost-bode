@@ -166,12 +166,11 @@ typedef struct
     float   DutyFeedback;         // Inner PI feedback contribution
     float   IRefFeedback;         // Outer PI feedback contribution
     float   VinFFMin;             // Minimum valid Vin for feedforward
-    float   VoutFFMin;            // Minimum valid Vout for feedforward
+    float   VRefFFMin;             // 前馈允许的最小电压参考值
+    float   VRefInv;               // 电压参考值倒数缓存
     float   IoutFFMin;            // Iout noise floor for feedforward
-    float   VinFFBlend;           // Vin feedforward blend factor
-    float   IoutFFBlend;          // Iout feedforward blend factor
-    float   VinFFBlendTime;       // Vin feedforward blend time in seconds
-    float   IoutFFBlendTime;      // Iout feedforward blend time in seconds
+    Uint16  IoutFFCounter;        // 输出电流前馈更新计数器
+    Uint16  IoutFFDivider;        // 输出电流前馈更新分频系数
     float   MAX_Duty, MIN_Duty;  // 占空比限幅
     float   DeadTime;
     float   MAX_DeadTime, MIN_DeadTime;

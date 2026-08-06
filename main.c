@@ -10,6 +10,8 @@ void main(void)
 {
     BoostApp_Init();
     BoostScheduler_Start();
+    LED2_ON;
+    LED3_OFF;
 
     for (;;)
     {
