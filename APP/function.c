@@ -18,9 +18,9 @@
 // Rise状态下各控制模式的软启动参数
 #define RISE_V_REF_START    60.0f    // 双环模式电压参考初值
 #define RISE_V_TARGET       75.0f   // 双环模式电压参考目标值
-#define RISE_V_REF_STEP     0.15f    // 每次状态机调用的电压参考步长
-#define RISE_I_REF_START    2.0f    // 单环模式电流参考初值
-#define RISE_I_TARGET       6.0f    // 单环模式电流参考目标值
+#define RISE_V_REF_STEP     0.015f    // 每次状态机调用的电压参考步长
+#define RISE_I_REF_START    1.0f    // 单环模式电流参考初值
+#define RISE_I_TARGET       12.0f    // 单环模式电流参考目标值
 #define RISE_I_REF_STEP     0.04f   // 每次状态机调用的电流参考步长
 #define RISE_D_TARGET       0.2f    // 开环模式占空比目标值
 #define RISE_D_STEP         0.002f   // 每次状态机调用的占空比步长
@@ -163,17 +163,26 @@ float PI_ComputeIncremental_AntiWindup(PIController *pi, float ref, float fbk)
 void PI_Init(BoostController *p)
 {
     // 电流内环参数
-    p->ctr.I_Loop.Ki       = 1143478.4318f / p->pwm.TBPRD;
+    // 下面是半载(20oumu, 4.7A电感电流/60V输入电压单电流环参数, fc = 10e3hz, PM = 60，一号参数)
+//    p->ctr.I_Loop.Ki       = 1204.5f;
+//    p->ctr.I_Loop.Ki_Ts    = p->ctr.I_Loop.Ki * p->pwm.Ts;
+//    p->ctr.I_Loop.Kp       = 0.0333f;
+    // 下面是全载(10oumu, 12A电感电流/48V输入电压单电流环参数, fc = 5e3hz, PM = 60，二号参数)
+//    p->ctr.I_Loop.Ki       = 298.0f;
+//    p->ctr.I_Loop.Ki_Ts    = p->ctr.I_Loop.Ki * p->pwm.Ts;
+//    p->ctr.I_Loop.Kp       = 0.0166f;
+    // 下面是全载(10oumu, 12A电感电流/48V输入电压单电流环参数, fc = 16e3hz, PM = 60，三号参数)
+    p->ctr.I_Loop.Ki       = 75.0f;
     p->ctr.I_Loop.Ki_Ts    = p->ctr.I_Loop.Ki * p->pwm.Ts;
-    p->ctr.I_Loop.Kp       = 487.0020f / p->pwm.TBPRD;
+    p->ctr.I_Loop.Kp       = 0.015f;
 
     // 电压外环参数
-    p->ctr.V_Loop.Ki       = 80.5714;
+    p->ctr.V_Loop.Ki       = 25.0f;
     p->ctr.V_Loop.Ki_Ts    = p->ctr.V_Loop.Ki * p->pwm.Ts;
-    p->ctr.V_Loop.Kp       = 0.3583f;
+    p->ctr.V_Loop.Kp       = 0.01f;
 
     // 电压外环限幅
-    p->ctr.V_Loop.OutMax   = 3.0f;   // I_Ref 最大 9A
+    p->ctr.V_Loop.OutMax   = 14.0f;   // I_Ref 最大 14A
     p->ctr.V_Loop.OutMin   = 0.0f;
     p->ctr.V_Loop.ErrMax   = 5.0f;   // 电压误差钳位 ±5V
     p->ctr.V_Loop.ErrMin   = -5.0f;
@@ -207,14 +216,16 @@ void Control_Init(BoostController *p)
     p->flag.SoftStartEn   = SOFTSTART_ENABLE;
 
     // 前馈使能为运行时配置，有效状态仅在前馈实际参与控制时置位。
-    p->flag.VinFeedforwardEnable  = 1U;
+    p->flag.VinFeedforwardEnable  = 0U;
     p->flag.IoutFeedforwardEnable = 1U;
     p->flag.VinFeedforwardActive  = 0U;
     p->flag.IoutFeedforwardActive = 0U;
 
     // ADC 标定系数: 物理量 = Gain * ADC电压 + Offset
-    p->adc.IL_Gain     = 7.5602f;
-    p->adc.IL_Offset   = -0.0194f;
+//    p->adc.IL_Gain     = 7.5602f;
+//    p->adc.IL_Offset   = -0.0194f;
+    p->adc.IL_Gain     = 13.328f;
+    p->adc.IL_Offset   = -0.0632f;
     p->adc.Vout_Gain   = 39.749f;
     p->adc.Vout_Offset = -0.1848f;
     p->adc.Vin_Gain    = 25.151f;
@@ -237,6 +248,8 @@ void Control_Init(BoostController *p)
     p->ctr.IoutFF_Min      = 0.1f;   // 输出电流小于0.1A时不使用负载电流前馈
     p->ctr.Duty_FF         = 0.0f;   // 输入电压前馈占空比初值
     p->ctr.IRef_FF         = 0.0f;   // 输出电流前馈参考值初值
+    p->ctr.IoutFF_Ramp     = 0.0f;   // 输出电流前馈从0开始渐入
+    p->ctr.IoutFF_RampStep = 0.00025f; // 约80kHz控制频率下对应约50ms渐入时间
     p->ctr.Duty_Feedback   = 0.0f;   // 电流PI占空比反馈分量初值
     p->ctr.IRef_Feedback   = 0.0f;   // 电压PI电流参考反馈分量初值
     Feedforward_UpdateVRefCache(p);
@@ -312,6 +325,7 @@ static void Vin_Feedforward_Reset(BoostController *p)
 static void Iout_Feedforward_Reset(BoostController *p)
 {
     p->ctr.IRef_FF = 0.0f;
+    p->ctr.IoutFF_Ramp = 0.0f;
     p->flag.IoutFeedforwardActive = 0U;
 }
 
@@ -406,7 +420,7 @@ static float Vin_Feedforward_Compute(BoostController *p)
 #pragma CODE_SECTION(Iout_Feedforward_Compute, ".TI.ramfunc")
 static float Iout_Feedforward_Compute(BoostController *p)
 {
-    float currentCalculated;
+    float currentTarget;
 
     // 仅在双环电压PI路径及相关采样值有效时允许输出电流前馈。
     if ((p->flag.IoutFeedforwardEnable == 0U) ||
@@ -421,14 +435,26 @@ static float Iout_Feedforward_Compute(BoostController *p)
         return 0.0f;
     }
 
-    // 每次有效调用均计算输出电流前馈，并限制在电压外环允许范围内。
-    currentCalculated = p->ctr.IoutFF_Gain *
-                        p->ctr.V_Ref *
-                        p->adc.Iout /
-                        p->adc.Vin;
-    p->ctr.IRef_FF = Control_Clamp(currentCalculated,
-                                   p->ctr.V_Loop.OutMin,
-                                   p->ctr.V_Loop.OutMax);
+    // 先计算完整前馈目标值，保留现有/Vin计算，不为渐入过程增加除法。
+    currentTarget = p->ctr.IoutFF_Gain *
+                    p->ctr.V_Ref *
+                    p->adc.Iout /
+                    p->adc.Vin;
+    currentTarget = Control_Clamp(currentTarget,
+                                  p->ctr.V_Loop.OutMin,
+                                  p->ctr.V_Loop.OutMax);
+
+    // 前馈有效后按固定步长从0渐入到1，仅增加一次加法和一次乘法。
+    if (p->ctr.IoutFF_Ramp < 1.0f)
+    {
+        p->ctr.IoutFF_Ramp += p->ctr.IoutFF_RampStep;
+        if (p->ctr.IoutFF_Ramp > 1.0f)
+        {
+            p->ctr.IoutFF_Ramp = 1.0f;
+        }
+    }
+
+    p->ctr.IRef_FF = currentTarget * p->ctr.IoutFF_Ramp;
     p->flag.IoutFeedforwardActive = (p->ctr.IRef_FF > 0.0f) ? 1U : 0U;
 
     return p->ctr.IRef_FF;
@@ -638,7 +664,7 @@ void PWM_Values_Init(BoostController *p)
     p->pwm.TBPRD = p->pwm.CPU_Freq/(2.0f * p->pwm.PWM_Freq);
     p->pwm.AComp = p->pwm.Duty * p->pwm.TBPRD;
     p->pwm.BComp = p->pwm.Duty * p->pwm.TBPRD;
-    p->pwm.DeadTime = 0.1f; // 死区时间，单位为us
+    p->pwm.DeadTime = 0.2f; // 死区时间，单位为us
     EALLOW;
     EPwm1Regs.DBRED = (Uint16)(p->pwm.DeadTime * 150.0f);
     EPwm1Regs.DBFED = (Uint16)(p->pwm.DeadTime * 150.0f);
@@ -693,20 +719,23 @@ void Process_Valley_Samples(BoostController *p)
 
     // 滤波和单位转换后存入全局变量
     TempIL_ = (Raw_Result_0 * ADC_Transform) * IIR_ALPHA + (1.0f - IIR_ALPHA) * TempIL_;
-//    p->adc.IL = p->adc.IL_Gain * TempIL_ + p->adc.IL_Offset;
-    p->adc.IL = 2.0f;
+    p->adc.IL = p->adc.IL_Gain * TempIL_ + p->adc.IL_Offset;
+
 
     TempVo_ = (Raw_Result_1 * ADC_Transform) * IIR_ALPHA + (1.0f - IIR_ALPHA) * TempVo_;
-//    p->adc.Vout = p->adc.Vout_Gain * TempVo_ + p->adc.Vout_Offset;
-    p->adc.Vout = 40.0f;
+    p->adc.Vout = p->adc.Vout_Gain * TempVo_ + p->adc.Vout_Offset;
+
 
     TempVi_ = (Raw_Result_2 * ADC_Transform) * IIR_ALPHA + (1.0f - IIR_ALPHA) * TempVi_;
-//    p->adc.Vin = p->adc.Vin_Gain * TempVi_ + p->adc.Vin_Offset;
-    p->adc.Vin = 30.0f;
+    p->adc.Vin = p->adc.Vin_Gain * TempVi_ + p->adc.Vin_Offset;
+
 
     TempIo_ = (Raw_Result_3 * ADC_Transform) * IIR_ALPHA + (1.0f - IIR_ALPHA) * TempIo_;
-//    p->adc.Iout = p->adc.Iout_Gain * TempIo_ + p->adc.Iout_Offset;
-    p->adc.Iout = 1.5f;
+    p->adc.Iout = p->adc.Iout_Gain * TempIo_ + p->adc.Iout_Offset;
+//    p->adc.IL = 2.0f;
+//    p->adc.Vout = 40.0f;
+//    p->adc.Vin = 30.0f;
+//    p->adc.Iout = 1.5f;
 
 }
 
@@ -915,7 +944,7 @@ void PWM_Update(BoostController *p)
 
     // 直接写入硬件寄存器
     EALLOW;
-    EPwm1Regs.CMPA.half.CMPA = CompareValue;
+    EPwm1A_SetCompare(CompareValue);
     EDIS;
 }
 

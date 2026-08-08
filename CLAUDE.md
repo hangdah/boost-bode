@@ -93,16 +93,16 @@ TI C2000 (TMS320F28335) 微逆变器 600 W 同步整流 Boost 升压变换器控
 **当前前馈实现**:
 
 - 输入电压前馈：`Duty_FF = VinFF_Gain × (1 - Vin / V_Ref)`，叠加到电流 PI 输出
-- 输出电流前馈：`IRef_FF = IoutFF_Gain × V_Ref × Iout / Vin`，叠加到电压 PI 输出
+- 输出电流前馈：完整目标为 `IoutFF_Gain × V_Ref × Iout / Vin`，实际量乘以0～1渐入系数后叠加到电压PI输出
 - 默认参数：`VinFF_Gain=1.0`、`IoutFF_Gain=0.5`、`VinFF_Min=20V`、
   `VRefFF_Min=30V`、`IoutFF_Min=0.1A`
-- 两路前馈默认使能，但仅在 `Run` 且模式/采样条件有效时 Active
+- 当前仅输出电流前馈默认使能，输入电压前馈关闭；输出前馈仅在`Run`且模式/采样条件有效时Active
 - 输入前馈使用 `VRef_Inv` 缓存，实时路径不执行 `Vin/V_Ref` 除法
-- 输出前馈无 Counter/Divider，每次有效控制调用执行一次 `/Vin`
-- Blend 已删除，关闭立即清零，在线切换可能造成控制量跳变
+- 输出前馈无 Counter/Divider，每次有效控制调用保留一次 `/Vin`；约50 ms渐入只使用加法和乘法
+- 输出电流前馈失效时立即清零，再次有效时从0渐入；输入电压前馈仍无Blend
 
 **PWM 同步采样** (ePWM 触发 ADC):
-- 当前有效路径为 SEQ1：SOCA 在 TBCTR=0 触发 → `Process_Valley_Samples()`（读 RESULT0-3）→ `Control_Loop_Compute()` → `PWM_Update()`
+- 当前有效路径为 SEQ1：SOCA 在 ePWM1 向下计数到 CMPB 时提前触发，使 ADC 实际保持时刻接近 TBCTR=0；CMPB 目标值为 72 ticks，并随 CMPA 动态限幅 → `Process_Valley_Samples()`（读 RESULT0-3）→ `Control_Loop_Compute()` → `PWM_Update()`
 - ePWM 已在 TBCTR=PRD 产生 SOCB，但 `ADC_Init()` 中 `EPWM_SOCB_SEQ2=0`，因此 SEQ2/`Process_Peak_Samples()` 当前不会由 PWM 触发
 - `INT_MOD_SEQ1=1`，SEQ1 每完成两次序列请求一次中断；在 160 kHz PWM 下，快速控制路径静态推算约 80 kHz
 - ADC 结果经 IIR 低通滤波 (`IIR_ALPHA=0.001f`) 和线性标定转为物理量（物理量 = Gain × ADC电压 + Offset）
@@ -112,13 +112,13 @@ TI C2000 (TMS320F28335) 微逆变器 600 W 同步整流 Boost 升压变换器控
 
 | ADCRESULT | 物理量 | 当前状态 |
 | --- | --- | --- |
-| RESULT0 / RESULT4 | `IL` | SEQ1 当前强制 2.0 A；SEQ2 保留真实标定 |
-| RESULT1 / RESULT5 | `Vout` | SEQ1 当前强制 40.0 V；SEQ2 保留真实标定 |
-| RESULT2 / RESULT6 | `Vin` | SEQ1 当前强制 30.0 V；SEQ2 保留真实标定 |
-| RESULT3 / RESULT7 | `Iout` | SEQ1 当前强制 1.5 A；SEQ2 保留真实标定 |
+| RESULT0 / RESULT4 | `IL` | SEQ1和SEQ2均使用标定换算 |
+| RESULT1 / RESULT5 | `Vout` | SEQ1和SEQ2均使用标定换算 |
+| RESULT2 / RESULT6 | `Vin` | SEQ1和SEQ2均使用标定换算 |
+| RESULT3 / RESULT7 | `Iout` | SEQ1和SEQ2均使用标定换算 |
 
-四路信号都有独立的 Gain/Offset，但当前有效的 `Process_Valley_Samples()` 已注释真实标定赋值并使用固定测试值。
-恢复闭环功率测试前必须恢复实际赋值，并用已知输入核对原始码、极性和标定结果。
+四路信号都有独立的Gain/Offset，当前有效的`Process_Valley_Samples()`已使用真实标定赋值，固定测试值仅保留为注释。
+闭环功率测试前仍必须用已知输入核对原始码、极性和标定结果。
 
 ### 中断系统架构
 
@@ -142,7 +142,7 @@ Init → Wait(1.5s延时) → Rise(参考斜坡) → Run(正常运行) → Err(�
 
 - **Init**: 清除故障标志，转 Wait
 - **Wait**: 延时约 1.5s（300 次 × 5ms Timer1），等待电源稳定，转 Rise
-- **Rise**: 按 `CtrlMode` 斜坡——双环 `V_Ref` 60→75 V（步长 0.15 V/5 ms）；单环 `I_Ref` 2→6 A（步长 0.04 A/5 ms）；开环 `u` 0.1→0.2（步长 0.002/5 ms）。首次进入时复位 PI/SMC 并使能 PWM，斜坡完成后转 Run
+- **Rise**: 按`CtrlMode`斜坡——双环`V_Ref` 60→75 V（步长0.015 V/5 ms）；单环`I_Ref` 1→12 A（步长0.04 A/5 ms）；开环`u` 0.1→0.2（步长0.002/5 ms）。首次进入时复位PI/SMC并使能PWM，斜坡完成后转Run
 - **Run**: 正常运行，当前双环 PI 与两路前馈在 ADC 中断中持续运行（当前 ISR 中无慢速保护）
 - **Err**: 关闭 PWM，锁死（需复位恢复）
 
@@ -210,7 +210,7 @@ exit.c     → XINT1 外部中断 (未使用)
 
 - SEQ1 使用固定采样值，不能直接用于真实闭环功率实验。
 - 软件 OCP/OVP/UVP 与短路检测未被当前调度调用，不能替代硬件 TZ。
-- 前馈无 Blend，在线切换会产生瞬时跳变。
+- 输出电流前馈具有约50 ms渐入，输入电压前馈仍无Blend；在线切换需在低功率条件下验证。
 - ADC ISR 约 80 kHz 仅为静态推算，必须用 GPIO 实测。
 - 电压 SMC 的 `VoltageLoopTs` 仍按旧时间基准计算，启用前必须结合实际 ISR 频率重新核对。
 

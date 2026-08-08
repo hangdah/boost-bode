@@ -19,13 +19,13 @@ Do not change PWM frequency, voltage targets, current limits, dead time, ADC cal
 
 ## Current Firmware Snapshot
 
-The current `Control_Init()` selection is dual-loop control with a PI voltage outer loop, a PI current inner loop, soft start enabled, and both feedforward paths enabled. The voltage reference ramps from 60 V to 75 V before entering `Run`.
+The current `Control_Init()` selection is dual-loop control with a PI voltage outer loop, a PI current inner loop, soft start enabled, output-current feedforward enabled, and input-voltage feedforward disabled. The voltage reference ramps from 60 V to 75 V before entering `Run`.
 
 - Input-voltage feedforward: `Duty_FF = VinFF_Gain * (1 - Vin / V_Ref)`; the ISR uses cached `VRef_Inv` to replace the division with multiplication.
-- Output-current feedforward: `IRef_FF = IoutFF_Gain * V_Ref * Iout / Vin`; it is recomputed on every valid control call and has no independent divider.
-- Blend/ramp logic for feedforward has been removed. Disabling a feedforward path clears it immediately, so online switching may cause a step.
+- Output-current feedforward: its full target is `IoutFF_Gain * V_Ref * Iout / Vin`; the applied `IRef_FF` ramps from 0 to the target over about 50 ms using an add-and-multiply coefficient and has no independent divider.
+- Input-voltage feedforward still has no blend. Invalidating either feedforward path clears it immediately; output-current feedforward ramps up again from zero when it next becomes valid.
 - ePWM SOCA triggers SEQ1 once per 160 kHz PWM period, but `INT_MOD_SEQ1=1` requests an ADC interrupt after every two sequences. The control-call rate is therefore statically estimated at about 80 kHz and must be verified with GPIO timing.
-- The active SEQ1 processing path currently overrides calibrated samples with `IL=2.0`, `Vout=40.0`, `Vin=30.0`, and `Iout=1.5`. Treat this as a test-only configuration; do not run real closed-loop power tests until actual ADC assignments are restored and verified.
+- The active SEQ1 processing path currently uses the calibrated `IL`, `Vout`, `Vin`, and `Iout` assignments; the former fixed test values remain commented out. Verify the actual ADC assignments and calibration on the board before closed-loop power tests.
 
 Keep this snapshot synchronized with `README.md`, `CLAUDE.md`, `adc_isr.md`, and `FeedForward.md` whenever control, ADC, or feedforward behavior changes.
 

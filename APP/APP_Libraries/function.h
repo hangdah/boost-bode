@@ -163,6 +163,8 @@ typedef struct
     float   IoutFF_Gain;          // 输出电流前馈增益
     float   Duty_FF;              // 输入电压前馈产生的占空比分量
     float   IRef_FF;              // 输出电流前馈产生的电流参考分量
+    float   IoutFF_Ramp;          // 输出电流前馈渐入系数，范围0~1
+    float   IoutFF_RampStep;      // 输出电流前馈每次控制调用的渐入步长
     float   Duty_Feedback;        // 电流PI产生的占空比反馈分量
     float   IRef_Feedback;        // 电压PI产生的电流参考反馈分量
     float   VinFF_Min;            // 允许前馈计算的最小输入电压

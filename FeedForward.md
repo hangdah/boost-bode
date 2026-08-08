@@ -9,7 +9,7 @@
 - `APP/APP_Libraries/function.h`：前馈标志和 `ControlValues` 成员。
 - `APP/adc.c`：前馈所处的 ADC ISR 调用链。
 
-当前实现已经删除 Blend 平滑机制和输出电流前馈分频机制。
+当前输出电流前馈没有分频机制，但增加了约50 ms线性渐入；输入电压前馈仍无Blend。
 
 ## 2. 当前默认配置
 
@@ -21,7 +21,7 @@ p->flag.OuterLoopMode = OUTER_LOOP_PI;
 p->flag.InnerLoopMode = INNER_LOOP_PI;
 p->flag.SoftStartEn   = SOFTSTART_ENABLE;
 
-p->flag.VinFeedforwardEnable  = 1U;
+p->flag.VinFeedforwardEnable  = 0U;
 p->flag.IoutFeedforwardEnable = 1U;
 p->flag.VinFeedforwardActive  = 0U;
 p->flag.IoutFeedforwardActive = 0U;
@@ -38,6 +38,8 @@ p->ctr.VRef_Inv      = 0.0f;
 p->ctr.IoutFF_Min    = 0.1f;
 p->ctr.Duty_FF       = 0.0f;
 p->ctr.IRef_FF       = 0.0f;
+p->ctr.IoutFF_Ramp   = 0.0f;
+p->ctr.IoutFF_RampStep = 0.00025f;
 p->ctr.Duty_Feedback = 0.0f;
 p->ctr.IRef_Feedback = 0.0f;
 ```
@@ -54,6 +56,8 @@ p->ctr.IRef_Feedback = 0.0f;
 | `IoutFF_Min` | 输出电流前馈的最小有效电流 |
 | `Duty_FF` | 输入电压前馈产生的占空比分量 |
 | `IRef_FF` | 输出电流前馈产生的电流参考分量 |
+| `IoutFF_Ramp` | 输出电流前馈渐入系数，范围0～1 |
+| `IoutFF_RampStep` | 每次控制调用的渐入步长，当前为0.00025 |
 | `Duty_Feedback` | 电流 PI 产生的占空比反馈分量 |
 | `IRef_Feedback` | 电压 PI 产生的电流参考反馈分量 |
 
@@ -119,7 +123,11 @@ Duty_FF = VinFF_Gain × (1 - Vin × VRef_Inv)
 控制框图公式为：
 
 ```text
-IRef_FF = IoutFF_Gain × V_Ref × Iout / Vin
+IRef_FF_Target = clamp(IoutFF_Gain × V_Ref × Iout / Vin,
+                       V_Loop.OutMin,
+                       V_Loop.OutMax)
+IoutFF_Ramp = clamp(IoutFF_Ramp + IoutFF_RampStep, 0, 1)
+IRef_FF = IRef_FF_Target × IoutFF_Ramp
 I_Ref = clamp(IRef_Feedback + IRef_FF,
               V_Loop.OutMin,
               V_Loop.OutMax)
@@ -139,9 +147,9 @@ I_Ref = clamp(IRef_Feedback + IRef_FF,
 6. `V_Ref > VRefFF_Min`。
 7. `Iout > IoutFF_Min`。
 
-条件无效时 `IRef_FF` 和 Active 标志立即清零。有效结果限制在电压环输出范围内。
+条件无效时`IRef_FF`、`IoutFF_Ramp`和Active标志立即清零。再次有效后，渐入系数从0开始，按当前约80 kHz控制频率静态估算约50 ms达到1。
 
-输出电流前馈没有 Counter/Divider；每次有效控制调用都重新计算，并执行一次 `/ Vin` 浮点除法。
+输出电流前馈没有 Counter/Divider；每次有效控制调用都重新计算，并保留一次`/ Vin`浮点除法。渐入过程只增加一次加法和一次乘法，不增加除法。
 
 ## 6. 控制模式矩阵
 
@@ -180,12 +188,12 @@ PI 计算结束后恢复原始限幅；反馈与前馈合成后再执行最终�
 - 单环模式复位输出电流前馈。
 - 电流内环为 SMC 时复位输入电压前馈。
 - 电压外环为 SMC 时复位输出电流前馈。
-- 进入 Rise 时复位 PI、SMC、两路前馈和对应反馈分量。
+- 进入 Rise 时复位 PI、SMC、两路前馈、IOUT渐入系数和对应反馈分量。
 - 进入 Err 时复位前馈并关闭 PWM。
 - 前馈函数检测到使能、状态、模式或采样条件无效。
 
-Blend 已删除。关闭前馈时立即清零，重新开启时直接使用完整前馈量，因此在线切换可能造成
-`I_Ref` 或占空比跳变。应在进入 Run 前配置好开关，或在低功率安全工况下切换。
+输出电流前馈关闭或条件无效时立即清零；重新有效后从0线性渐入，不再直接加入完整目标值。
+输入电压前馈仍无Blend，在线切换可能造成占空比跳变，应在低功率安全工况下验证。
 
 ## 9. 除法与执行频率
 
@@ -195,7 +203,7 @@ Blend 已删除。关闭前馈时立即清零，重新开启时直接使用完�
 | --- | ---: |
 | 输入电压前馈 | 0 次，使用 `VRef_Inv` 乘法 |
 | 输出电流前馈 | 1 次，`... / Vin` |
-| Blend | 已删除 |
+| IOUT前馈渐入 | 0次除法；每次有效调用增加一次加法和一次乘法 |
 | 输出前馈分频 | 已删除 |
 
 当前 PWM 为 160 kHz，SEQ1 每个 PWM 周期触发一次，但 `INT_MOD_SEQ1 = 1` 使 ADC 每完成两次序列才请求中断，
@@ -204,7 +212,7 @@ Blend 已删除。关闭前馈时立即清零，重新开启时直接使用完�
 
 ## 10. 当前调试状态与风险
 
-当前有效的 `Process_Valley_Samples()` 将四个控制量强制为：
+当前有效的`Process_Valley_Samples()`已经使用真实ADC标定赋值，以下固定测试值只保留为注释：
 
 ```c
 IL = 2.0f;
@@ -213,12 +221,11 @@ Vin = 30.0f;
 Iout = 1.5f;
 ```
 
-真实 Gain/Offset 赋值被注释。因而当前双环及前馈使用的是固定测试值，不是实际 SEQ1 采样值。
-恢复真实闭环功率测试前必须先恢复采样标定路径并在 PWM 禁止、低能量条件下验证。
+当前双环及前馈使用实际SEQ1换算值。闭环功率测试前仍必须在PWM禁止、低能量条件下验证通道映射、原始码和Gain/Offset。
 
 ## 11. 验证清单
 
-- 确认工程中不存在 Blend、前馈 Counter 或前馈 Divider。
+- 确认输出电流前馈渐入不包含除法、Counter或Divider，并在约4000次有效调用后到达1。
 - 确认 `VRef_Inv` 在所有代码内 `V_Ref` 更新路径后刷新。
 - 30/45/60 V 输入、75 V 参考时，`Duty_FF` 理论值分别约为 0.6/0.4/0.2。
 - 验证 `I_Ref = IRef_Feedback + IRef_FF` 和 `u = Duty_Feedback + Duty_FF`，且最终结果不越限。

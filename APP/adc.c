@@ -44,18 +44,14 @@ void ADC_Init(void)
     AdcRegs.ADCTRL3.bit.SMODE_SEL   = 1;    // 0 = 顺序采样模式 (Sequential Sampling Mode)。1 = 同步采样模式 (Simultaneous Sampling Mode)
 
     // 5. 配置 SEQ1 (由 ePWM_SOCA 触发)
-    AdcRegs.ADCMAXCONV.bit.MAX_CONV1 = 0x3;
+    AdcRegs.ADCMAXCONV.bit.MAX_CONV1 = 0x1;
     AdcRegs.ADCCHSELSEQ1.bit.CONV00  = 0x0;
     AdcRegs.ADCCHSELSEQ1.bit.CONV01  = 0x1;
-    AdcRegs.ADCCHSELSEQ1.bit.CONV02  = 0x8;
-    AdcRegs.ADCCHSELSEQ1.bit.CONV03  = 0x9;
 
     // 6. 配置 SEQ2 (由 ePWM_SOCB 触发)
-    AdcRegs.ADCMAXCONV.bit.MAX_CONV2 = 0x3;
+    AdcRegs.ADCMAXCONV.bit.MAX_CONV2 = 0x1;
     AdcRegs.ADCCHSELSEQ2.bit.CONV04  = 0x0;
     AdcRegs.ADCCHSELSEQ2.bit.CONV05  = 0x1;
-    AdcRegs.ADCCHSELSEQ2.bit.CONV06  = 0x8;
-    AdcRegs.ADCCHSELSEQ2.bit.CONV07  = 0x9;
 
     // 7. 设置触发源和中断使能
     AdcRegs.ADCTRL2.bit.EPWM_SOCA_SEQ1 = 1; // 0: 禁止ePWM SOCA触发SEQ1; 1: 允许ePWM SOCA触发SEQ1
@@ -110,7 +106,7 @@ interrupt void adc_isr(void)
                        p->adc.Vin,
                        p->adc.Vout,
                        p->adc.IL,
-                       p->adc.Iout);
+                       p->ctr.u);
 #endif
 
     PieCtrlRegs.PIEACK.all = PIEACK_GROUP1;

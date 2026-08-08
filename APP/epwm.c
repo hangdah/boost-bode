@@ -13,13 +13,44 @@
 
 #pragma CODE_SECTION(EPwm1A_SetCompare, ".TI.ramfunc")
 
+// ADC SOCA的目标提前量，实际CMPB会随CMPA动态限幅。
+static volatile Uint16 EPWM1_AdcSocAdvanceTicks = ADC_SOC_ADVANCE_TICKS_INITIAL;
+
 void EPwm1A_SetCompare(Uint16 val)
 {
+    Uint16 advanceTicks;
+
+    advanceTicks = EPWM1_AdcSocAdvanceTicks;
+
+    // 向下计数时需满足CMPB<CMPA，保证SOCA位于D_CMPA之后、ZERO之前。
+    if (val <= 1U)
+    {
+        // 启动或关断状态下CMPA可能为0，此时PWM输出由Trip-Zone禁止。
+        advanceTicks = 1U;
+    }
+    else if (advanceTicks >= val)
+    {
+        advanceTicks = val - 1U;
+    }
+
+    if ((EPwm1Regs.TBPRD > 1U) && (advanceTicks >= EPwm1Regs.TBPRD))
+    {
+        advanceTicks = EPwm1Regs.TBPRD - 1U;
+    }
+
     EPwm1Regs.CMPA.half.CMPA = val;  //设置占空比
+    EPwm1Regs.CMPB = advanceTicks;    //同步更新ADC SOCA提前触发位置
 }
 void EPwm1B_SetCompare(Uint16 val)
 {
-    EPwm1Regs.CMPB = val;  //设置占空比
+    // 保留原接口名称；CMPB现用于ADC SOCA，实际值在下一次PWM更新时按CMPA限幅。
+    EPWM1_SetAdcSocAdvanceTicks(val);
+}
+
+void EPWM1_SetAdcSocAdvanceTicks(Uint16 advanceTicks)
+{
+    // CMPB不能为0；与CMPA和TBPRD的边界在下一次PWM更新时统一限幅。
+    EPWM1_AdcSocAdvanceTicks = (advanceTicks < 1U) ? 1U : advanceTicks;
 }
 void EPwm2A_SetCompare(Uint16 val)
 {
@@ -86,6 +117,8 @@ void EPWM1_Init(Uint16 tbprd){
     EPwm1Regs.CMPCTL.bit.SHDWBMODE = CC_SHADOW;     //影子装载
     EPwm1Regs.CMPCTL.bit.LOADAMODE = CC_CTR_ZERO;   //CTR = 0时装载
     EPwm1Regs.CMPCTL.bit.LOADBMODE = CC_CTR_ZERO;   //CTR = 0时装载
+    // CMPA尚未首次更新时使用安全最小值；之后按72 ticks目标值随CMPA动态限幅。
+    EPwm1Regs.CMPB = 1U;
 
     //初始化动作模块，AQ
     //set actions
@@ -94,8 +127,9 @@ void EPWM1_Init(Uint16 tbprd){
     EPwm1Regs.AQCTLA.bit.CAD = AQ_SET;
 
     EPwm1Regs.AQCTLB.bit.ZRO = AQ_NO_ACTION;
-    EPwm1Regs.AQCTLB.bit.CBU = AQ_CLEAR;
-    EPwm1Regs.AQCTLB.bit.CBD = AQ_SET;
+    // ePWM1B由死区模块以ePWM1A为输入产生，CMPB仅用于ADC SOCA触发。
+    EPwm1Regs.AQCTLB.bit.CBU = AQ_NO_ACTION;
+    EPwm1Regs.AQCTLB.bit.CBD = AQ_NO_ACTION;
 
     //初始化死区模块，DB
     EPwm1Regs.DBCTL.bit.OUT_MODE = DB_FULL_ENABLE;      //对epwmA还是epwmB有效
@@ -110,10 +144,11 @@ void EPWM1_Init(Uint16 tbprd){
     EPwm1Regs.TZCLR.all = 0xffff;                   // TZ中断标志位全部清0；
     EPwm1Regs.TZEINT.all = 0;                       // 中断均不使能；
 
-    // ePWM产生SOCA信号 (用于波谷采样)
+    // ePWM产生SOCA信号，提前触发以使ADC实际保持时刻接近计数器谷值。
     EPwm1Regs.ETSEL.bit.SOCAEN = 1;        // 使能 ePWM1 的 SOCA 事件
-    EPwm1Regs.ETSEL.bit.SOCASEL = ET_CTR_ZERO; // <--- BUG修复: 在计数器为0时触发 (波谷)
+    EPwm1Regs.ETSEL.bit.SOCASEL = ET_CTRD_CMPB; // 向下计数到CMPB时触发，位于ZERO之前
     EPwm1Regs.ETPS.bit.SOCAPRD = ET_1ST;     // 每个事件都触发
+    EPwm1Regs.ETCLR.bit.SOCA = 1;             // 清除可能遗留的SOCA事件标志
 
     // ePWM产生SOCB信号 (用于波峰采样)
     EPwm1Regs.ETSEL.bit.SOCBEN = 1;        // <--- BUG修复: 使能 ePWM1 的 SOCB 事件 (不是SOCAEN)

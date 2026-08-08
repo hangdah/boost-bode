@@ -11,7 +11,8 @@
 
 ePWM1 使用增减计数模式：
 
-- `TBCTR = 0` 时产生 SOCA，触发 ADC SEQ1。
+- 向下计数到 `CMPB` 时产生 SOCA，提前触发 ADC SEQ1，使实际采样保持时刻尽量接近 `TBCTR = 0`。
+- CMPB 目标提前量为 72 ticks；PWM 更新时会同步限幅，正常运行中保持 `1 <= CMPB < CMPA`。
 - `TBCTR = TBPRD` 时 ePWM 产生 SOCB，但 ADC 侧 `EPWM_SOCB_SEQ2 = 0`，SEQ2 当前不会被 SOCB 自动触发。
 - `SOCAPRD = ET_1ST`，因此 SOCA 每个 PWM 周期产生一次。
 
@@ -20,7 +21,7 @@ ADC 的关键配置如下：
 ```c
 AdcRegs.ADCTRL1.bit.SEQ_CASC    = 0;
 AdcRegs.ADCTRL1.bit.CONT_RUN    = 0;
-AdcRegs.ADCTRL1.bit.ACQ_PS      = 1;
+AdcRegs.ADCTRL1.bit.ACQ_PS      = 5;
 AdcRegs.ADCTRL3.bit.SMODE_SEL   = 1;
 
 AdcRegs.ADCTRL2.bit.EPWM_SOCA_SEQ1 = 1;
@@ -31,6 +32,9 @@ AdcRegs.ADCTRL2.bit.INT_ENA_SEQ2   = 1;
 ```
 
 `INT_MOD_SEQ1 = 1` 表示 SEQ1 每完成两次序列才请求一次中断。按当前静态配置推算：
+
+当前 `TBCLK = 150 MHz`，`ADCCLK = 12.5 MHz`，`ACQ_PS = 5` 对应 480 ns 采样窗口，
+因此初始提前量取 `480 ns * 150 MHz = 72 ticks`。该数值仅为调试起点，最终需要结合示波器波形确定。
 
 | 项目 | 频率/周期 |
 | --- | --- |
@@ -61,10 +65,10 @@ ADC电压 = ADC码值 × 3.0 / 4095
 
 `IIR_ALPHA` 当前为 `0.001f`。
 
-## 4. 当前必须注意的采样测试覆盖
+## 4. 当前采样状态与验证要求
 
-当前真正执行的 SEQ1 谷值采样函数 `Process_Valley_Samples()` 虽然仍读取并滤波
-`ADCRESULT0~3`，但四条标定赋值已被注释，控制器实际使用固定测试值：
+当前真正执行的SEQ1采样函数`Process_Valley_Samples()`读取并滤波`ADCRESULT0~3`，
+四条真实标定赋值已经启用。以下固定测试值仅保留为注释：
 
 ```c
 p->adc.IL   = 2.0f;
@@ -73,8 +77,7 @@ p->adc.Vin  = 30.0f;
 p->adc.Iout = 1.5f;
 ```
 
-因此当前双环 PI 和两路前馈并未使用真实的 SEQ1 ADC 物理量。该配置只能用于软件流程或低能量调试，
-不能据此进行真实闭环功率测试。
+当前双环PI和前馈使用真实SEQ1换算量，但在闭环功率测试前仍必须验证同步采样通道含义、原始码、极性和Gain/Offset。
 
 `Process_Peak_Samples()` 仍使用实际 Gain/Offset 标定，但由于 SEQ2 的 PWM 触发关闭，该路径当前不会自动执行。
 
@@ -111,7 +114,7 @@ p->flag.OuterLoopMode = OUTER_LOOP_PI;
 p->flag.InnerLoopMode = INNER_LOOP_PI;
 p->flag.SoftStartEn   = SOFTSTART_ENABLE;
 
-p->flag.VinFeedforwardEnable  = 1U;
+p->flag.VinFeedforwardEnable  = 0U;
 p->flag.IoutFeedforwardEnable = 1U;
 ```
 
@@ -151,15 +154,17 @@ dutyCalculated = p->ctr.VinFF_Gain *
 ### 7.2 输出电流前馈
 
 ```text
-IRef_FF = IoutFF_Gain × V_Ref × Iout / Vin
+IRef_FF_Target = IoutFF_Gain × V_Ref × Iout / Vin
+IRef_FF = IRef_FF_Target × IoutFF_Ramp
 ```
 
-输出电流前馈没有独立分频计数器；每次有效控制调用都重新计算，并执行一次变量浮点除法。
+输出电流前馈没有独立分频计数器；每次有效控制调用都重新计算，并保留一次变量浮点除法。
+`IoutFF_Ramp`每次增加`0.00025f`并限制到1，按约80 kHz控制频率静态估算约50 ms完成渐入；渐入本身只增加加法和乘法。
 
 ### 7.3 开关行为
 
-前馈 Blend 已完全删除。前馈使能关闭、状态不是 `Run`、控制模式不允许或采样阈值无效时，对应前馈量立即清零。
-运行中直接切换使能可能造成 `I_Ref` 或占空比跳变，应只在低功率安全工况验证。
+输出电流前馈有效后从0渐入到完整目标；输入电压前馈仍无Blend。前馈使能关闭、状态不是`Run`、控制模式不允许或采样阈值无效时，对应前馈量立即清零。
+输出电流前馈再次有效时重新执行约50 ms渐入。输入电压前馈在线切换仍可能造成占空比跳变，应只在低功率安全工况验证。
 
 ## 8. `pwm.Ts` 的当前含义
 
@@ -176,9 +181,9 @@ p->pwm.Ts = 2.0f / p->pwm.PWM_Freq;
 ## 9. 上板验证清单
 
 - 先保持 PWM 禁止，确认 SEQ1 原始 ADC 码值和通道映射。
-- 恢复真实标定赋值前，检查四个固定测试值是否已移除。
+- 确认四路真实标定赋值保持启用，四个固定测试值保持注释状态。
 - 用 LED5 或独立 GPIO 测量完整 ADC ISR 时间和实际中断频率。
 - 确认 ISR 在下一次同源中断前结束并留有裕量。
 - 验证 160 kHz PWM、死区、占空比限幅和 TZ1 关断。
-- 在低压限流条件下验证两路前馈的方向、限幅和在线切换跳变。
+- 在低压限流条件下验证两路前馈的方向、限幅，以及输出电流前馈约50 ms渐入过程。
 - 电压 SMC 的分频时间基准仍需单独核对，不能直接按当前注释认定为 2 kHz。
