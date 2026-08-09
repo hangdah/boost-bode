@@ -35,7 +35,7 @@ TI C2000 (TMS320F28335) 微逆变器 600 W 同步整流 Boost 升压变换器控
 
 - `.cproject` / `.ccsproject` 声明 `LINKER_COMMAND_FILE=28335_RAM_lnk.cmd`（RAM 调试），但**该文件不存在于工程中**
 - 现有构建产物（`Debug/makefile` + `Debug/dah_boost_600w.map`）实际链接的是 `DSP2833x_Librsries/F28335.cmd`（Flash）+ `DSP2833x_Librsries/DSP2833x_Headers_nonBIOS.cmd` + `IQmath.lib`；map 显示 `.TI.ramfunc` 装载于 FLASHD、运行于 RAML0，**最后一次实际构建是 Flash 部署**
-- `_FLASHOK` 已在 `APP/APP_Libraries/function.h` 中定义为 `1`，`APP/boost_app.c` 中的 ramfunc memcpy 生效（与 Flash 链接一致）
+- `_FLASHOK` 已在 `APP/APP_Libraries/control_types.h` 中定义为 `1`，`APP/boost_app.c` 中的 ramfunc memcpy 生效（与 Flash 链接一致）
 - **后果**: 当前已有 `Debug/makefile` 可以完成 Flash 构建，但 CCS 重新生成构建文件后可能重新引用缺失的
   `28335_RAM_lnk.cmd`。迁移工程或重新生成配置前先确定部署方案：
   - **Flash 部署**（与现有产物一致）：把工程链接器设置改为 `DSP2833x_Librsries/F28335.cmd`
@@ -46,7 +46,7 @@ TI C2000 (TMS320F28335) 微逆变器 600 W 同步整流 Boost 升压变换器控
 
 ### 核心设计模式：句柄架构 (Handle-based Architecture)
 
-全部控制状态封装在 `APP/APP_Libraries/function.h` 的 `BoostController` 结构体中，包含四个子结构：
+全部控制状态封装在 `APP/APP_Libraries/control_types.h` 的 `BoostController` 结构体中，包含四个子结构：
 
 | 子结构 | 用途 |
 |--------|------|
@@ -59,7 +59,7 @@ TI C2000 (TMS320F28335) 微逆变器 600 W 同步整流 Boost 升压变换器控
 
 ### 控制策略
 
-**控制模式选择**（枚举定义于 `APP/APP_Libraries/function.h`，当前值在 `APP/function.c` 的 `Control_Init()` 中设置）:
+**控制模式选择**（枚举定义于 `APP/APP_Libraries/control_types.h`，当前值在 `APP/control_config.c` 的 `Control_Init()` 中设置）:
 
 | 模式 | 枚举值 | `CtrlMode` | 说明 |
 |------|--------|-----------|------|
@@ -87,7 +87,7 @@ TI C2000 (TMS320F28335) 微逆变器 600 W 同步整流 Boost 升压变换器控
 - `D_eq = 1 - Vin/Vout`（Boost 稳态等效控制；Vout < 0.5V 时置 0 防除零），`S = IL_ref - IL`（滑模面=电流误差）
 - `sat()` 为边界层饱和函数，在 ±Phi 范围内线性，范围外硬切换，消除抖振
 - 参数: `K=0.05`, `Phi=0.5`, 输出限幅 [0.1, 0.7]
-- 关键函数: `SMC_Init()` / `SMC_Reset()` / `SMC_Compute()`（均位于 `APP/function.c`）
+- 关键函数: `SMC_Init()` 位于 `APP/control_config.c`，`SMC_Reset()` / `SMC_Compute()` 位于 `APP/control_algorithm.c`
 - 注意: Vin 已纳入 ADC 采样和线性标定，SMC 上电前仍必须确认 Vin/Vout 采样值和标定系数有效
 
 **当前前馈实现**:
@@ -134,7 +134,7 @@ TI C2000 (TMS320F28335) 微逆变器 600 W 同步整流 Boost 升压变换器控
 
 ### 状态机
 
-`APP/APP_Libraries/function.h` 中的 `StateM` 枚举定义五个状态：
+`APP/APP_Libraries/control_types.h` 中的 `StateM` 枚举定义五个状态：
 
 ```
 Init → Wait(1.5s延时) → Rise(参考斜坡) → Run(正常运行) → Err(故障锁死)
@@ -182,7 +182,7 @@ main.c
  └── boost_app.h → 应用初始化、调度启动和后台任务
 
 boost_app.c
- ├── function.h → BoostController 定义和控制初始化
+ ├── function.h → 控制模块兼容聚合入口
  ├── adc.h      → ADC_Init(), adc_isr()
  ├── timer1.h   → Timer1_Init(), Timer1_Start()
  ├── epwm.h     → EPWM1_Init() 和时基控制
@@ -191,7 +191,11 @@ boost_app.c
  └── sci.h      → SCI-A初始化和后台轮询通信
 
 adc.c / timer0.c / timer1.c  → 通过 GetBoostHandle() 获取 BoostController 指针
-function.c → 所有控制核心逻辑 (PI/SMC/保护/状态机/PWM更新)
+control_config.c    → 控制模式及PI/SMC参数初始化
+control_algorithm.c → PI/SMC/前馈与高速控制环
+control_sampling.c  → ADC采样结果处理
+control_pwm.c       → PWM参数、占空比更新与启停
+control_state.c     → 状态机、软启动与软件保护
 exit.c     → XINT1 外部中断 (未使用)
 ```
 

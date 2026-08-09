@@ -7,9 +7,11 @@
 
 本文涉及的主要代码：
 
-- `APP/function.c`：ADC数据处理、前馈计算、双环PI、限幅和状态复位。
+- `APP/control_sampling.c`：ADC数据处理。
+- `APP/control_algorithm.c`：前馈计算、双环PI和限幅。
+- `APP/control_state.c`：状态切换时的前馈复位。
 - `APP/adc.c`：ADC初始化、SEQ1中断和实时调用顺序。
-- `APP/APP_Libraries/function.h`：前馈标志、ADC变量和控制变量定义。
+- `APP/APP_Libraries/control_types.h`：前馈标志、ADC变量和控制变量定义。
 
 ## 2. 当前实验配置
 

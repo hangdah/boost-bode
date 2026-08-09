@@ -35,7 +35,7 @@
 
 ## 当前默认配置
 
-当前源码在 `APP/function.c` 的 `Control_Init()` 中配置为：
+当前源码在 `APP/control_config.c` 的 `Control_Init()` 中配置为：
 
 | 项目 | 默认值 |
 | --- | --- |
@@ -120,7 +120,7 @@ ADC 工作在双序列器、同步采样模式，当前控制流程实际使用�
 
 ### 3. 控制模式
 
-在 `APP/function.c` 的 `Control_Init()` 中修改 `CtrlMode`、`InnerLoopMode` 和 `OuterLoopMode` 可切换控制策略。
+在 `APP/control_config.c` 的 `Control_Init()` 中修改 `CtrlMode`、`InnerLoopMode` 和 `OuterLoopMode` 可切换控制策略。
 
 | 控制模式 | 说明 | 软启动目标 |
 | --- | --- | --- |
@@ -186,13 +186,17 @@ SCI 和 DAC 功能分别由 `APP/APP_Libraries/sci.h` 中的 `SCI_COMM_ENABLE`�
 ├─ main.c                         程序入口
 ├─ APP/
 │  ├─ boost_app.c                 应用初始化、调度启动和后台任务
-│  ├─ function.c                  控制算法、状态机、采样处理和保护
+│  ├─ control_config.c            控制模式及PI/SMC参数初始化
+│  ├─ control_algorithm.c         PI、SMC、前馈与高速控制环
+│  ├─ control_sampling.c          ADC采样结果处理
+│  ├─ control_pwm.c               PWM参数、占空比更新与启停
+│  ├─ control_state.c             状态机、软启动与软件保护
 │  ├─ adc.c / epwm.c              ADC 与 ePWM 配置及中断
 │  ├─ timer0.c / timer1.c         CPU 定时器模块
 │  ├─ sci.c / dac.c               串口和外部 DAC 调试
 │  ├─ mppt.c                      P&O MPPT 算法（尚未接入主流程）
 │  ├─ led.c / exit.c              LED 与外部中断模块
-│  └─ APP_Libraries/              应用层头文件
+│  └─ APP_Libraries/              应用层头文件（function.h保留为兼容入口）
 ├─ DSP2833x_Librsries/            F28335 支持源码、链接文件和 IQmath 库
 ├─ targetConfigs/                 CCS 目标连接配置
 ├─ BoostSerialMonitor.m           MATLAB 串口波形显示脚本
@@ -240,7 +244,7 @@ DSP2833x_Librsries/F28335.cmd
 DSP2833x_Librsries/DSP2833x_Headers_nonBIOS.cmd
 ```
 
-同时，`APP/APP_Libraries/function.h` 中 `_FLASHOK` 当前为 `1`，程序会复制 `.TI.ramfunc` 并调用 `InitFlash()`，这对应 Flash 部署方式。因此重新生成工程文件或更换电脑后，若链接时报找不到 `28335_RAM_lnk.cmd`，应先在 CCS 中确认部署方案：
+同时，`APP/APP_Libraries/control_types.h` 中 `_FLASHOK` 当前为 `1`，程序会复制 `.TI.ramfunc` 并调用 `InitFlash()`，这对应 Flash 部署方式。因此重新生成工程文件或更换电脑后，若链接时报找不到 `28335_RAM_lnk.cmd`，应先在 CCS 中确认部署方案：
 
 - 使用当前 Flash 方案：将链接命令文件设置为仓库内的 `DSP2833x_Librsries/F28335.cmd`，并保留 `DSP2833x_Headers_nonBIOS.cmd`；
 - 改为 RAM 调试：需要自行补充匹配的 RAM 链接文件，并将 `_FLASHOK` 设为 `0`。
@@ -268,13 +272,13 @@ gmake -C Debug all
 
 ## 调参入口
 
-常用配置集中在 `APP/function.c`：
+常用配置按职责分布在控制模块中：
 
-- `Control_Init()`：控制模式、软启动开关、前馈使能与参数、ADC 标定系数和占空比限幅；
-- `PI_Init()`：电压环和电流环 PI 参数；
-- `SMC_Init()`：内外环 SMC 参数、外环分频系数和输出电容；
+- `APP/control_config.c` 中的 `Control_Init()`：控制模式、软启动开关、前馈使能与参数、ADC 标定系数和占空比限幅；
+- `APP/control_config.c` 中的 `PI_Init()`：电压环和电流环 PI 参数；
+- `APP/control_config.c` 中的 `SMC_Init()`：内外环 SMC 参数、外环分频系数和输出电容；
 - `RISE_*` 宏：软启动初值、目标值和步长；
-- `PWM_Values_Init()`：CPU 频率、PWM 频率和死区时间。
+- `APP/control_pwm.c` 中的 `PWM_Values_Init()`：CPU 频率、PWM 频率和死区时间。
 
 修改控制参数后应重新编译，并从禁用 PWM、低压限流的条件重新验证。不要直接照搬当前 PI/SMC 参数到不同的电感、电容、采样电路或功率等级。
 

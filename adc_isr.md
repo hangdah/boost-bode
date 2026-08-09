@@ -2,8 +2,9 @@
 
 ## 1. 文档范围
 
-本文依据当前工程中的 `APP/adc.c`、`APP/epwm.c`、`APP/function.c` 和
-`APP/APP_Libraries/function.h`，说明 ADC 触发、中断、采样处理、前馈计算和 PWM 更新的实际关系。
+本文依据当前工程中的 `APP/adc.c`、`APP/epwm.c`、`APP/control_sampling.c`、
+`APP/control_algorithm.c`、`APP/control_pwm.c` 和 `APP/APP_Libraries/control_types.h`，
+说明 ADC 触发、中断、采样处理、前馈计算和 PWM 更新的实际关系。
 
 硬件开关频率仍为 160 kHz，但“PWM 频率”“ADC 序列触发频率”和“控制函数调用频率”不能混为一谈。
 

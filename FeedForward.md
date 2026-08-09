@@ -5,8 +5,9 @@
 本文依据当前工作区中的实际代码，说明输入电压前馈、输出电流前馈、PI 反馈分量及控制模式之间的关系。
 实现来源主要为：
 
-- `APP/function.c`：前馈计算、PI 动态限幅、环路调度和状态复位。
-- `APP/APP_Libraries/function.h`：前馈标志和 `ControlValues` 成员。
+- `APP/control_algorithm.c`：前馈计算、PI 动态限幅和环路调度。
+- `APP/control_state.c`：状态切换时的前馈复位。
+- `APP/APP_Libraries/control_types.h`：前馈标志和 `ControlValues` 成员。
 - `APP/adc.c`：前馈所处的 ADC ISR 调用链。
 
 当前输出电流前馈没有分频机制，但增加了约50 ms线性渐入；输入电压前馈仍无Blend。

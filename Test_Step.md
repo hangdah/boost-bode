@@ -17,7 +17,7 @@
 
 ### 2.1 当前默认控制模式
 
-`APP/function.c` 的 `Control_Init()` 当前配置为：
+`APP/control_config.c` 的 `Control_Init()` 当前配置为：
 
 ```c
 p->flag.InnerLoopMode = INNER_LOOP_PI;
@@ -33,7 +33,7 @@ p->flag.IoutFeedforwardEnable = 1U;
 
 ### 2.2 ADC 当前使用固定测试值
 
-`APP/function.c` 的 `Process_Valley_Samples()` 当前没有把 ADC 换算结果写入控制变量，而是使用固定值：
+`APP/control_sampling.c` 的 `Process_Valley_Samples()` 当前没有把 ADC 换算结果写入控制变量，而是使用固定值：
 
 ```c
 p->adc.IL   = 2.0f;
@@ -85,7 +85,7 @@ p->adc.Iout = 1.5f;
 
 ## 3. 三种模式的快速配置
 
-以下变量均在 `APP/function.c` 的 `Control_Init()` 中设置：
+以下变量均在 `APP/control_config.c` 的 `Control_Init()` 中设置：
 
 | 实验模式 | `CtrlMode` | `InnerLoopMode` | `OuterLoopMode` | `SoftStartEn` | 初始前馈 |
 | --- | --- | --- | --- | --- | --- |
@@ -120,7 +120,7 @@ p->adc.Iout = 1.5f;
 - 确认电流正方向与控制误差定义一致；增加占空比后，`IL` 应向正方向增加。
 - 使用示波器检查 ADC 采样点是否避开开关尖峰。
 - 确认采样值没有超量程、负饱和、明显跳变或通道错位。
-- 核对 `APP/APP_Libraries/function.h` 中的 `IIR_ALPHA = 0.001f`。按约 80 kHz 更新率估算，其等效低通截止频率只有约 12.7 Hz，可能给电流反馈带来明显延迟；闭环上电前必须用实测波形评估，不能在未验证滤波延迟时直接沿用现有 PI 增益。
+- 核对 `APP/APP_Libraries/control_types.h` 中的 `IIR_ALPHA = 0.001f`。按约 80 kHz 更新率估算，其等效低通截止频率只有约 12.7 Hz，可能给电流反馈带来明显延迟；闭环上电前必须用实测波形评估，不能在未验证滤波延迟时直接沿用现有 PI 增益。
 
 ### 4.4 调试和记录
 
@@ -155,7 +155,7 @@ p->flag.VinFeedforwardEnable  = 0U;
 p->flag.IoutFeedforwardEnable = 0U;
 ```
 
-开环占空比软启动参数位于 `APP/function.c` 文件开头：
+开环占空比软启动参数位于 `APP/control_state.c` 文件开头：
 
 ```c
 #define RISE_D_TARGET  0.2f
@@ -230,7 +230,7 @@ p->flag.VinFeedforwardEnable  = 0U;
 p->flag.IoutFeedforwardEnable = 0U;
 ```
 
-电流参考软启动参数位于 `APP/function.c` 文件开头：
+电流参考软启动参数位于 `APP/control_state.c` 文件开头：
 
 ```c
 #define RISE_I_REF_START  2.0f
@@ -306,7 +306,7 @@ p->flag.VinFeedforwardEnable  = 0U;
 p->flag.IoutFeedforwardEnable = 0U;
 ```
 
-电压参考软启动参数位于 `APP/function.c` 文件开头：
+电压参考软启动参数位于 `APP/control_state.c` 文件开头：
 
 ```c
 #define RISE_V_REF_START  60.0f
@@ -477,12 +477,12 @@ p->flag.IoutFeedforwardEnable = 1U;
 | 选择控制模式 | `CtrlMode` | `Control_Init()` | 三选一，不要同时改控制流程 |
 | 选择内环 PI | `InnerLoopMode` | `Control_Init()` | 设置为 `INNER_LOOP_PI` |
 | 选择外环 PI | `OuterLoopMode` | `Control_Init()` | 双环设置为 `OUTER_LOOP_PI` |
-| 开环目标占空比 | `RISE_D_TARGET` | `APP/function.c` 文件开头 | 从小值逐步增加 |
-| 开环爬升速度 | `RISE_D_STEP` | `APP/function.c` 文件开头 | 过大可能造成电流突升 |
-| 单环电流目标 | `RISE_I_TARGET` | `APP/function.c` 文件开头 | 必须小于已验证安全电流 |
-| 电流起始值/步长 | `RISE_I_REF_START`、`RISE_I_REF_STEP` | `APP/function.c` 文件开头 | 影响软启动冲击 |
-| 双环电压目标 | `RISE_V_TARGET` | `APP/function.c` 文件开头 | 最终额定目标为 75 V |
-| 电压起始值/步长 | `RISE_V_REF_START`、`RISE_V_REF_STEP` | `APP/function.c` 文件开头 | 影响输出过冲和启动时间 |
+| 开环目标占空比 | `RISE_D_TARGET` | `APP/control_state.c` 文件开头 | 从小值逐步增加 |
+| 开环爬升速度 | `RISE_D_STEP` | `APP/control_state.c` 文件开头 | 过大可能造成电流突升 |
+| 单环电流目标 | `RISE_I_TARGET` | `APP/control_state.c` 文件开头 | 必须小于已验证安全电流 |
+| 电流起始值/步长 | `RISE_I_REF_START`、`RISE_I_REF_STEP` | `APP/control_state.c` 文件开头 | 影响软启动冲击 |
+| 双环电压目标 | `RISE_V_TARGET` | `APP/control_state.c` 文件开头 | 最终额定目标为 75 V |
+| 电压起始值/步长 | `RISE_V_REF_START`、`RISE_V_REF_STEP` | `APP/control_state.c` 文件开头 | 影响输出过冲和启动时间 |
 | 电流 PI | `I_Loop.Kp`、`I_Loop.Ki` | `PI_Init()` | 先固定采样频率，再逐项整定 |
 | 电压 PI | `V_Loop.Kp`、`V_Loop.Ki` | `PI_Init()` | 必须在稳定内环基础上整定 |
 | 电流参考上限 | `V_Loop.OutMax` | `PI_Init()` | 当前为 3.0 A，不能盲目提高 |
