@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-This Code Composer Studio (CCS) project supports TMS320F28335 Boost Bode sweeps for duty-to-Vout/IL and current/voltage loop gain. CCS selects the mode and starts acquisition. The DSP transmits I/Q via SCI and MATLAB computes gain and phase. The default mode is ordinary Boost control. `main.c` owns system startup and the foreground loop. Application peripherals and control logic live in `APP/` (`adc.c`, `epwm.c`, `mppt.c`, timers, LED, and helper functions), with public declarations in `APP/APP_Libraries/`. Device-support sources, linker command files, assembly startup code, and `IQmath.lib` are under `DSP2833x_Librsries/`. CCS metadata is stored in `.project`, `.cproject`, and `.ccsproject`; the target connection is defined by `targetConfigs/TMS320F28335.ccxml`. TI common/device headers and floating-point libraries are under `Libraries/`. Treat `Debug/` as generated build output. `BoostApp_Init()` directly sequences control and board setup; ISR modules include `boost_app.h` for the shared handle and specific control headers for functions. Keep `function.h` only as a compatibility aggregate; avoid adding pass-through initialization layers.
+This Code Composer Studio (CCS) project supports TMS320F28335 Boost Bode sweeps for duty-to-Vout/IL and current/voltage loop gain. CCS enables and arms sweep service. MATLAB selects the mode and each frequency, requests raw sample batches over SCI, and computes gain and phase. The default mode is ordinary Boost control. `main.c` owns system startup and the foreground loop. Application peripherals and control logic live in `APP/` (`adc.c`, `epwm.c`, `mppt.c`, timers, LED, and helper functions), with public declarations in `APP/APP_Libraries/`. Device-support sources, linker command files, assembly startup code, and `IQmath.lib` are under `DSP2833x_Librsries/`. CCS metadata is stored in `.project`, `.cproject`, and `.ccsproject`; the target connection is defined by `targetConfigs/TMS320F28335.ccxml`. TI common/device headers and floating-point libraries are under `Libraries/`. Treat `Debug/` as generated build output. `BoostApp_Init()` directly sequences control and board setup; ISR modules include `boost_app.h` for the shared handle and specific control headers for functions. Keep `function.h` only as a compatibility aggregate; avoid adding pass-through initialization layers.
 
 ## Hardware Baseline
 
@@ -31,12 +31,10 @@ Keep this snapshot synchronized with `README.md` and `CLAUDE.md` whenever contro
 
 ## Bode Sweep Behavior
 
-- Keep measurement selection separate from the existing open-loop/single-loop/dual-loop `CtrlMode`. The sweep module selects a matching PI or open-loop configuration and disables feedforward. The mode latches before time bases start and the other settings latch on Arm.
-- The ADC ISR injects and accumulates I/Q; Timer1 checks operating-point stability; the background task sends each frequency over SCI. Keep string formatting and frequency setup out of the ISR.
-- Power-stage results use unfiltered calibrated ADC samples. Loop gain includes the existing `IIR_ALPHA=0.001` feedback filter and digital delays. Keep the existing calibration and feedback path separate from sweep acquisition.
-- Sweep tests require explicit Arm and Start, measured sample rate, perturbation amplitude, and experimental voltage/current limits. GPIO12 is muxed to TZ1 in sweep mode. Sampled voltage/current limits and TZ latch off the sweep. Verify the physical TZ wiring, PWM load timing, and ISR budget on the board.
-- In ordinary control, SCI CSV is `Vin,Vout,IL,u`; the legacy wave monitor defaults to Iout for channel 4. Sweep frames go to `BoostBodeMonitor.m`.
-- `SlowP()` and `ShortOff()` are not scheduled in ordinary control. The sweep checks its own experimental limits and keeps PWM off until the operator arms it.
+- MATLAB chooses one mode and frequency at a time, waits for transients, requests a capture, and fits the raw integer samples. Keep frequency sequencing and response math on the host. The ADC ISR controls PWM and writes samples. Timer1 checks stability and the host timeout. SCI transport runs in the background.
+- Power-stage data uses calibrated raw ADC codes and the preceding PWM command. Loop measurements include the existing feedback IIR and command delays. Verify PWM load timing and ADC sample alignment on the board.
+- CCS `Bode_EnableOnBoot` opts in to sweep service, and `Bode_Arm` and MATLAB START permit soft start. GPIO12 is muxed to TZ1 in sweep mode. Voltage and current limits, TZ, and local disarm shut down the PWM. STOP, RX errors, and loss of keepalive remove excitation while the existing control path resumes.
+- SCI uses CRC-protected binary batches at 115200 baud for sweep service. Ordinary control keeps the existing `Vin,Vout,IL,u` CSV and `BoostSerialMonitor.m`. `SlowP()` and `ShortOff()` remain unscheduled in ordinary control.
 
 ## Build, Test, and Development Commands
 

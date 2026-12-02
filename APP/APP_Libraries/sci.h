@@ -41,6 +41,21 @@ extern SCIA_Debug SCIA_Debug_1;
 
 void SCIA_Init(Uint32 baud);
 void SCIA_SendByte(Uint16 data);
+
+/* Bode 帧的读写仅由后台调用。包头字段见 bode_sweep.h。 */
+#define SCIA_FRAME_NONE   0U
+#define SCIA_FRAME_READY  1U
+#define SCIA_FRAME_ERROR  2U
+Uint16 SCIA_BodeReadFrame(const Uint16 **frame);
+void SCIA_BodeResetRx(void);
+Uint16 SCIA_BodePump(void);
+Uint16 *SCIA_BodeTxPayload(void);
+void SCIA_BodeQueueFrame(Uint16 type, Uint16 mode, Uint16 point, Uint16 sequence, Uint16 count,
+                         Uint32 fs, Uint32 freq, Uint16 length, Uint16 flags);
+Uint16 SCIA_ReadLE16(const Uint16 *bytes);
+Uint32 SCIA_ReadLE32(const Uint16 *bytes);
+void SCIA_WriteLE16(Uint16 *bytes, Uint16 value);
+void SCIA_WriteLE32(Uint16 *bytes, Uint32 value);
 void SCIA_SendString(const char *message);
 Uint16 SCIA_TryReceiveByte(Uint16 *data);
 void SCIA_Debug_Init(SCIA_Debug *p_debug, Uint16 updateDiv);

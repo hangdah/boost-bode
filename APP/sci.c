@@ -5,6 +5,7 @@
  */
 
 #include "sci.h"
+#include "bode_sweep.h"
 #include "led.h"
 #include <stdint.h>
 
@@ -78,6 +79,30 @@ void SCIA_SendByte(Uint16 data)
     }
 
     SciaRegs.SCITXBUF = data & 0x00FFU;
+}
+
+/* 扫频发送使用非阻塞接口，每次后台只填充当前可用的 FIFO 槽。 */
+static Uint16 SCIA_TrySendByte(Uint16 data)
+{
+    if (SciaRegs.SCIFFTX.bit.TXFFST == 16U) return 0U;
+    SciaRegs.SCITXBUF = data & 0xFFU;
+    return 1U;
+}
+
+/* 错误后清除接收状态和残留字节，由上层撤销扰动并重新找帧。 */
+static Uint16 SCIA_TakeRxError(void)
+{
+    Uint16 rxError = SciaRegs.SCIRXST.bit.RXERROR;
+    if ((rxError == 0U) && (SciaRegs.SCIFFRX.bit.RXFFOVF == 0U)) return 0U;
+    if (rxError != 0U)
+    {
+        SciaRegs.SCICTL1.bit.SWRESET = 0U;
+        SciaRegs.SCICTL1.bit.SWRESET = 1U;
+    }
+    SciaRegs.SCIFFRX.bit.RXFIFORESET = 0U;
+    SciaRegs.SCIFFRX.bit.RXFFOVRCLR = 1U;
+    SciaRegs.SCIFFRX.bit.RXFIFORESET = 1U;
+    return 1U;
 }
 
 /**
@@ -323,6 +348,147 @@ static void SCIA_InitGpio(void)
     GpioCtrlRegs.GPBMUX1.bit.GPIO35 = 1;
 
     EDIS;
+}
+
+/* 扫频二进制帧。这里仅搬运字节，控制和采样状态由 bode_sweep.c 管理。 */
+#define TX_PAYLOAD_MAX (6U * BODE_BLOCK_SAMPLES)
+#define WIRE_CRC_BYTES 2U
+
+static Uint16 rx[BODE_HEADER_BYTES + RX_PAYLOAD_MAX + WIRE_CRC_BYTES];
+static Uint16 tx[BODE_HEADER_BYTES + TX_PAYLOAD_MAX + WIRE_CRC_BYTES];
+static Uint16 rxUsed, rxLength, txNext, txLength;
+
+Uint16 SCIA_ReadLE16(const Uint16 *bytes)
+{
+    return bytes[0] | (bytes[1] << 8);
+}
+
+Uint32 SCIA_ReadLE32(const Uint16 *bytes)
+{
+    return (Uint32)SCIA_ReadLE16(bytes) | ((Uint32)SCIA_ReadLE16(bytes + 2) << 16);
+}
+
+void SCIA_WriteLE16(Uint16 *bytes, Uint16 value)
+{
+    bytes[0] = value & 0xFFU;
+    bytes[1] = value >> 8;
+}
+
+void SCIA_WriteLE32(Uint16 *bytes, Uint32 value)
+{
+    SCIA_WriteLE16(bytes, (Uint16)value);
+    SCIA_WriteLE16(bytes + 2, (Uint16)(value >> 16));
+}
+
+static Uint16 SCIA_BodeCrc(const Uint16 *bytes, Uint16 count)
+{
+    Uint16 crc = 0xFFFFU;
+    Uint16 i;
+    while (count-- != 0U)
+    {
+        crc ^= *bytes++ << 8;
+        for (i = 0U; i < 8U; i++)
+        {
+            if ((crc & 0x8000U) != 0U) crc = (crc << 1) ^ 0x1021U;
+            else crc <<= 1;
+        }
+    }
+    return crc;
+}
+
+/* 数据区由调用者先填好。整个帧排入后台，ISR 不触碰 SCI。 */
+void SCIA_BodeQueueFrame(Uint16 type, Uint16 mode, Uint16 point, Uint16 sequence, Uint16 count,
+                            Uint32 fs, Uint32 freq, Uint16 length, Uint16 flags)
+{
+    Uint16 end = BODE_HEADER_BYTES + length;
+    tx[0] = 0xA5U;
+    tx[1] = 0x5AU;
+    tx[W_VERSION] = BODE_VERSION;
+    tx[W_TYPE] = type;
+    tx[W_MODE] = mode;
+    SCIA_WriteLE16(tx + W_POINT, point);
+    SCIA_WriteLE16(tx + W_SEQUENCE, sequence);
+    SCIA_WriteLE16(tx + W_COUNT, count);
+    SCIA_WriteLE32(tx + W_FS, fs);
+    SCIA_WriteLE32(tx + W_FREQ, freq);
+    SCIA_WriteLE16(tx + W_LENGTH, length);
+    SCIA_WriteLE16(tx + W_FLAGS, flags);
+    SCIA_WriteLE16(tx + end, SCIA_BodeCrc(tx + W_VERSION, end - W_VERSION));
+    txNext = 0U;
+    txLength = end + WIRE_CRC_BYTES;
+}
+
+/* 扫描同步字，收完整帧后才执行命令。RX 错误或 CRC 错误撤掉扰动。 */
+Uint16 SCIA_BodeReadFrame(const Uint16 **frame)
+{
+    Uint16 byte;
+    Uint16 budget = 16U;
+    if (SCIA_TakeRxError() != 0U)
+    {
+        rxUsed = 0U;
+        /* SCI 复位可能截断串口上一帧，主机按 CRC/超时处理。 */
+        txNext = txLength;
+        return SCIA_FRAME_ERROR;
+    }
+    while ((budget-- != 0U) && SCIA_TryReceiveByte(&byte))
+    {
+        if (rxUsed == 0U)
+        {
+            if (byte == 0xA5U) rx[rxUsed++] = byte;
+            continue;
+        }
+        if ((rxUsed == 1U) && (byte != 0x5AU))
+        {
+            rxUsed = (byte == 0xA5U) ? 1U : 0U;
+            continue;
+        }
+
+        rx[rxUsed++] = byte;
+        if (rxUsed == BODE_HEADER_BYTES)
+        {
+            Uint16 payload = SCIA_ReadLE16(rx + W_LENGTH);
+            if ((payload > RX_PAYLOAD_MAX) || (rx[W_VERSION] != BODE_VERSION))
+            {
+                rxUsed = 0U;
+                return SCIA_FRAME_ERROR;
+            }
+            rxLength = BODE_HEADER_BYTES + payload + WIRE_CRC_BYTES;
+        }
+        if ((rxUsed >= BODE_HEADER_BYTES) && (rxUsed == rxLength))
+        {
+            Uint16 end = rxLength - WIRE_CRC_BYTES;
+            rxUsed = 0U;
+            if (SCIA_BodeCrc(rx + W_VERSION, end - W_VERSION) != SCIA_ReadLE16(rx + end))
+            {
+                return SCIA_FRAME_ERROR;
+            }
+            *frame = rx;
+            return SCIA_FRAME_READY;
+        }
+    }
+    return SCIA_FRAME_NONE;
+}
+
+
+/* 每次只尝试填满当下可用的 FIFO 槽，保留主循环处理 STOP 的机会。 */
+Uint16 SCIA_BodePump(void)
+{
+    Uint16 budget = 16U;
+    while ((txNext < txLength) && (budget-- != 0U) && SCIA_TrySendByte(tx[txNext]))
+    {
+        txNext++;
+    }
+    return txNext == txLength;
+}
+
+Uint16 *SCIA_BodeTxPayload(void)
+{
+    return tx + BODE_HEADER_BYTES;
+}
+
+void SCIA_BodeResetRx(void)
+{
+    rxUsed = 0U;
 }
 
 #endif /* SCI_COMM_ENABLE */

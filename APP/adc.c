@@ -80,8 +80,7 @@ interrupt void adc_isr(void)
             // 3. PWM更新
             if (Bode_Injecting != 0U)
             {
-                // 临时叠加并写入 PWM，恢复 u 后可同时采到注入前后的量。
-                // 开环下恢复 u 也能避免下次中断在上一拍扰动值上再次叠加。
+                // 临时写入带扰动的占空比，保留基础 u 供下一拍控制和采样使用。
                 float baseDuty = p->ctr.u;
                 p->ctr.u = Bode_InjectDuty(p);
                 PWM_Update(p);
@@ -121,7 +120,7 @@ interrupt void adc_isr(void)
     }
 
 #if SCI_COMM_ENABLE
-    // 扫频时 SCI 由后台发送逐频 I/Q 帧，此处只捕获普通波形快照。
+    // 扫频数据由后台二进制发送；普通模式仍保留串口波形快照。
     if (Bode_Enabled == 0U)
     {
         // data_1~data_4: Vin, Vout, IL, duty command u

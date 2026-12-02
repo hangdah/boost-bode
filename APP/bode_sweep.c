@@ -1,169 +1,111 @@
-/*
- * Boost 逐点扫频。后台准备频点和发送 SCI 数据，Timer1 判断工作点是否稳定，
- * SEQ1 ADC 中断用同一相位生成扰动并同步累加。MATLAB 用累加结果计算幅相。
- * 阅读入口：先看 Bode_Service 如何开始一个频点，再到 adc_isr 看怎么注入，
- * 最后回到 Bode_Collect 的 BODE_PLANT 分支看采集。
- */
-
 #include "bode_sweep.h"
 #include "control_pwm.h"
 #include "sci.h"
 #include <math.h>
-#include <stdio.h>
 
-#define BODE_MAX_POINTS       64U
-#define BODE_MEASURE_CYCLES   8U
-#define BODE_MIN_SETTLE       0.2f
-#define BODE_STABLE_TICKS     40U       /* Timer1, 5 ms per tick */
-#define BODE_V_STABLE_BAND    0.5f
-#define BODE_I_STABLE_BAND    0.2f
-#define BODE_ADC_SCALE        (3.0f / 4095.0f)
-#define BODE_TWO_PI           6.28318530718f
+/* DSP 只执行 MATLAB 下发的一个频点。ADC 注入/采样，Timer1 监督，
+ * 后台用 SCI 收命令、发送已经采好的样本。 */
+#define BODE_STABLE_TICKS  40U  /* Timer1 每 5 ms，约 200 ms。 */
+#define BODE_LEASE_TICKS   400U /* 主机失联 2 s 时撤销扰动。 */
+#define BODE_ADC_SCALE     (3.0f / 4095.0f)
+#define BODE_TWO_PI        6.28318530718f
+#define BODE_RING_MASK     (BODE_RING_SIZE - 1U)
 
-/* 一个频点可同时命中多个无效原因，按位合并后随数据发送。 */
-#define BODE_POINT_CLIPPED    0x01U
-#define BODE_POINT_ADC_RAIL   0x02U
-#define BODE_POINT_SOC_MOVED  0x04U
-
-typedef enum
+enum
 {
-    POINT_IDLE,      /* 没有正在处理的频点。 */
-    POINT_ACTIVE,    /* 正在注入，先等暂态衰减，再做 I/Q 累加。 */
-    POINT_COMPLETE   /* 当前点已测完，等待后台读取和发送。 */
-} BodePointState;
+    BAD_CONFIG = 1, BAD_COMMAND, BUSY, LINK_LOST,
+    TRIPPED, LIMIT_REACHED, DISARMED
+};
 
-typedef struct
-{
-    float Dc;  /* 以测量窗口的首样本为偏置，减小累加中的直流分量。 */
-    float I;   /* 与 cos 同相的累加值，即复数实部。 */
-    float Q;   /* 与 -sin 正交的累加值，即复数虚部。 */
-} BodePhasor;
-
-volatile BodeConfig Bode_Config = {BODE_OFF, 0.0f, 10.0f, 2000.0f, 10U,
-                                  0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-volatile Uint16 Bode_Arm;
-volatile Uint16 Bode_Start;
-volatile Uint16 Bode_Stop;
-volatile Uint16 Bode_Status;
+volatile Uint16 Bode_EnableOnBoot = 0U;
+volatile Uint16 Bode_Arm = 0U;
+volatile Uint16 Bode_Fault;
+volatile Uint16 Bode_OverflowCount;
 Uint16 Bode_Enabled;
 Uint16 Bode_Injecting;
 
-/* 上电锁定测量模式；收到 Arm 并校验通过后才发布其余配置。 */
-static Uint16 bodeMode;
-static volatile BodeConfig config;
-static volatile Uint16 armed;
-static volatile Uint16 abortStatus;
-static volatile Uint16 sweepRunning;
-static volatile Uint16 stableTicks;
-static float stableVout;
-static float stableIL;
-static float dutyPerTick;
+/* CONFIG 只在 PWM 关断、首次 START 之前改变。 */
+static Uint16 mode;
+static Uint32 sampleRateMilliHz;
+static float dutyTarget, currentTarget, voutLimit, ilLimit;
+static volatile Uint16 started, readyRequested, stableTicks, leaseTicks, linkLost;
+static float stableVout, stableIL;
 
-/* 频率表保存的是每周期的样本数，实际频率由 Fs 除以该样本数得到。 */
-static Uint16 pointPeriods[BODE_MAX_POINTS];
-static Uint16 pointCount;
-static Uint16 pointIndex;
-/* 后台填好参数后置 ACTIVE，ADC 累加完成后置 COMPLETE，后台才读取结果。 */
-static volatile Uint16 pointState;
-static volatile Uint16 periodSamples;  /* 一个正弦周期包含多少次 ADC 中断。 */
-static volatile Uint16 phaseIndex;     /* 当前是这个周期里的第几个样本，从 0 开始。 */
-static volatile Uint16 settleCycles;   /* 还要等待的整周期数，减到 0 后才累加。 */
-static volatile Uint16 measureCycles;  /* 已经累加完的整周期数。 */
-static volatile Uint16 pointFlags;
-static Uint16 firstSocCompare;
-static float pointHz;
-static volatile float rotateCosMinusOne;
-static volatile float rotateSin;
-static volatile float phaseCos;
-static volatile float phaseSin;
-static float rawVout;
-static float rawIL;
+/* SET_FREQ 停止注入后更新振荡器，最后发布 frequencyEnabled。 */
+static volatile Uint16 frequencyEnabled, periodSamples, phaseIndex;
+static volatile float amplitude, phaseCos, phaseSin, rotateCosMinusOne, rotateSin;
+static Uint16 sampleFlags;
 static float injectedIRef;
-/* input 是比值的分母，output1/2 是分子，具体信号由测量模式决定。 */
-static volatile BodePhasor input;
-static volatile BodePhasor output1;
-static volatile BodePhasor output2;
 
-/* 在 PWM 时基和中断启动前调用。测量模式决定建立工作点所用的控制模式。 */
-void Bode_Init(BoostController *p)
+/* ADC 是唯一生产者。后台在 captureActive 清零后读取样本。 */
+static volatile Uint16 captureActive, capturePending, captureFlags;
+static volatile Uint16 ringWrite, ringRead, samplesLeft, decimation, decimationTick;
+static volatile Uint16 ring[BODE_RING_SIZE][3];
+static Uint16 previousDuty, previousBase, previousSoc, previousFlags, havePrevious;
+static Uint16 firstSoc, haveFirstSoc;
+
+/* 只记录当前频点。频点编号、采样请求和频率均由 MATLAB 指定。 */
+static Uint16 pointId, sentSamples, blockSequence;
+static Uint32 actualMilliHz, captureRateMilliHz;
+
+void Bode_Init(void)
 {
-    bodeMode = Bode_Config.Mode;
-    Bode_Enabled = (bodeMode != BODE_OFF);
+    Bode_Enabled = (Bode_EnableOnBoot != 0U);
     if (Bode_Enabled == 0U)
     {
         return;
     }
 
-    Bode_Status = BODE_WAIT_ARM;
-    dutyPerTick = 1.0f / (float)(Uint16)p->pwm.TBPRD;
-    /* 只将 GPIO12 配置为低有效 TZ1，供扫频时的硬件关断使用。 */
+    /* 只在扫频服务模式将 GPIO12 配为低有效 TZ1。 */
     EALLOW;
     GpioCtrlRegs.GPAPUD.bit.GPIO12 = 0U;
     GpioCtrlRegs.GPAQSEL1.bit.GPIO12 = 3U;
     GpioCtrlRegs.GPAMUX1.bit.GPIO12 = 1U;
     EDIS;
-    p->flag.SoftStartEn = SOFTSTART_ENABLE;
-    p->flag.InnerLoopMode = INNER_LOOP_PI;
-    p->flag.OuterLoopMode = OUTER_LOOP_PI;
-    p->flag.VinFeedforwardEnable = 0U;
-    p->flag.IoutFeedforwardEnable = 0U;
-    if (bodeMode == BODE_PLANT)
-    {
-        p->flag.CtrlMode = CTRL_MODE_OPEN_LOOP;
-    }
-    else if (bodeMode == BODE_CURRENT_LOOP)
-    {
-        p->flag.CtrlMode = CTRL_MODE_SINGLE_LOOP;
-    }
-    else
-    {
-        p->flag.CtrlMode = CTRL_MODE_DUAL_LOOP;
-    }
 }
 
-/* 软启动的许可条件。通过这里仍需等原状态机进入 Rise 才会使能 PWM。 */
 #pragma CODE_SECTION(Bode_PowerAllowed, ".TI.ramfunc")
 Uint16 Bode_PowerAllowed(void)
 {
-    return (armed != 0U) && (Bode_Arm != 0U) && (abortStatus == 0U) &&
+    return (started != 0U) && (Bode_Arm != 0U) && (Bode_Fault == 0U) &&
            (GpioDataRegs.GPADAT.bit.GPIO12 != 0U);
 }
 
-/* 复用原软启动斜坡：功率级改用设定占空比，电流环改用设定电流。 */
 #pragma CODE_SECTION(Bode_RiseTarget, ".TI.ramfunc")
 float Bode_RiseTarget(float normalTarget)
 {
-    if (bodeMode == BODE_PLANT)
-    {
-        return config.Duty;
-    }
-    if (bodeMode == BODE_CURRENT_LOOP)
-    {
-        return config.CurrentRef;
-    }
+    if (mode == BODE_PLANT) return dutyTarget;
+    if (mode == BODE_CURRENT_LOOP) return currentTarget;
     return normalTarget;
 }
 
-/* Timer1 每 5 ms 检查一次。以窗口首值为基准，持续约 200 ms 才判稳。 */
-#pragma CODE_SECTION(Bode_CheckOperatingPoint, ".TI.ramfunc")
-void Bode_CheckOperatingPoint(const BoostController *p)
+/* 超时只撤销扰动，已进入 Rise/Run 的调节器恢复基础控制量。 */
+#pragma CODE_SECTION(Bode_TimerTick, ".TI.ramfunc")
+void Bode_TimerTick(const BoostController *p)
 {
     float vout = p->adc.Vout;
     float il = p->adc.IL;
 
-    /* 扫频时暂停判稳；闭环还要求被控量已经接近参考值。 */
-    if ((sweepRunning != 0U) ||
-        ((bodeMode == BODE_VOLTAGE_LOOP) &&
-         (fabsf(vout - p->ctr.V_Ref) > BODE_V_STABLE_BAND)) ||
-        ((bodeMode == BODE_CURRENT_LOOP) &&
-         (fabsf(il - p->ctr.I_Ref) > BODE_I_STABLE_BAND)))
+    if ((leaseTicks != 0U) && (--leaseTicks == 0U))
     {
-        stableTicks = 0U;
-        return;
+        if ((frequencyEnabled != 0U) || (capturePending != 0U) ||
+            (readyRequested != 0U))
+        {
+            frequencyEnabled = 0U;
+            captureActive = 0U;
+            if (p->flag.StateM == Wait) started = 0U;
+            linkLost = 1U;
+        }
     }
 
-    if ((stableTicks == 0U) || (fabsf(vout - stableVout) > BODE_V_STABLE_BAND) ||
-        (fabsf(il - stableIL) > BODE_I_STABLE_BAND))
+    if ((p->flag.StateM != Run) || (frequencyEnabled != 0U) ||
+        ((mode == BODE_VOLTAGE_LOOP) && (fabsf(vout - p->ctr.V_Ref) > 0.5f)) ||
+        ((mode == BODE_CURRENT_LOOP) && (fabsf(il - p->ctr.I_Ref) > 0.2f)))
+    {
+        stableTicks = 0U;
+    }
+    else if ((stableTicks == 0U) || (fabsf(vout - stableVout) > 0.5f) ||
+             (fabsf(il - stableIL) > 0.2f))
     {
         stableVout = vout;
         stableIL = il;
@@ -175,405 +117,500 @@ void Bode_CheckOperatingPoint(const BoostController *p)
     }
 }
 
-/* 每次 SEQ1 采样后判定是否允许更新 PWM，并设置本次样本是否叠加扰动。 */
+/* SEQ1 已读入原始码。先保护，之后才允许更新控制/PWM。 */
 #pragma CODE_SECTION(Bode_BeginSample, ".TI.ramfunc")
 Uint16 Bode_BeginSample(BoostController *p)
 {
-    Uint16 stop = 0U;
+    Uint16 fault = 0U;
     Bode_Injecting = 0U;
-    if ((armed == 0U) || (abortStatus != 0U))
+    if ((started == 0U) || (Bode_Fault != 0U))
     {
         return 0U;
     }
 
-    /* 对这一次采到的原始码直接标定，供实验越限检查和功率级测量使用。 */
-    rawIL = (float)p->adc.IL_Raw * BODE_ADC_SCALE * p->adc.IL_Gain + p->adc.IL_Offset;
-    rawVout = (float)p->adc.Vout_Raw * BODE_ADC_SCALE * p->adc.Vout_Gain + p->adc.Vout_Offset;
-
-    /* 启动前 OST 由软件主动置位，进入软启动并使能 PWM 后才把 OST 当作故障。 */
     if ((GpioDataRegs.GPADAT.bit.GPIO12 == 0U) ||
         ((EPwm1Regs.TZFLG.bit.OST != 0U) &&
          ((p->flag.RiseInitialized != 0U) || (p->flag.StateM == Run))))
     {
-        stop = BODE_TRIP;
+        fault = TRIPPED;
     }
-    else if ((rawVout >= config.VoutLimit) || (rawIL >= config.ILimit))
+    else if (((float)p->adc.Vout_Raw * BODE_ADC_SCALE * p->adc.Vout_Gain +
+              p->adc.Vout_Offset >= voutLimit) ||
+             ((float)p->adc.IL_Raw * BODE_ADC_SCALE * p->adc.IL_Gain +
+              p->adc.IL_Offset >= ilLimit))
     {
-        stop = BODE_LIMIT;
+        fault = LIMIT_REACHED;
     }
     else if (Bode_Arm == 0U)
     {
-        stop = BODE_DISARMED;
+        fault = DISARMED;
     }
 
-    if (stop != 0U)
+    if (fault != 0U)
     {
         PWM_Disable();
         p->flag.StateM = Err;
-        abortStatus = stop;
+        frequencyEnabled = 0U;
+        captureActive = 0U;
+        Bode_Fault = fault;
         return 0U;
     }
 
-    if (p->flag.StateM != Run)
+    if (p->flag.StateM == Run)
     {
-        return (p->flag.StateM == Rise) && (p->flag.RiseInitialized != 0U);
+        Bode_Injecting = frequencyEnabled;
+        sampleFlags = 0U;
+        /* 当前 ADC 已经采完。若上一拍影子还未装载，不能拿它配对。 */
+        if ((captureActive != 0U) &&
+            ((havePrevious == 0U) || (EPwm1Regs.CMPCTL.bit.SHDWAFULL != 0U) ||
+             (EPwm1Regs.CMPCTL.bit.SHDWBFULL != 0U)))
+        {
+            sampleFlags |= BODE_PWM_LATE;
+        }
+        return 1U;
     }
-
-    /* Stop 只撤掉正弦扰动；撤销 Arm 或发生故障时由上面的分支关断 PWM。 */
-    if ((sweepRunning != 0U) && (Bode_Stop == 0U) && (pointState == POINT_ACTIVE))
-    {
-        Bode_Injecting = 1U;
-    }
-    return 1U;
+    return (p->flag.StateM == Rise) && (p->flag.RiseInitialized != 0U);
 }
 
-/* 电压环测量的注入点：电压 PI 输出和电流 PI 输入之间的电流参考。 */
+/* 电压 PI 输出仍在 p->ctr.I_Ref，仅用返回值驱动电流 PI。 */
 #pragma CODE_SECTION(Bode_InjectCurrentReference, ".TI.ramfunc")
 float Bode_InjectCurrentReference(float reference, float minValue, float maxValue)
 {
-    if (bodeMode != BODE_VOLTAGE_LOOP)
+    if ((Bode_Injecting == 0U) || (mode != BODE_VOLTAGE_LOOP))
     {
         return reference;
     }
-
-    if (maxValue > config.ILimit)
-    {
-        maxValue = config.ILimit;
-    }
-    /* 保存内环实际接收到的参考值，供采集阶段作为比值的分母。 */
-    injectedIRef = reference + config.Amplitude * phaseSin;
+    if (maxValue > ilLimit) maxValue = ilLimit;
+    injectedIRef = reference + amplitude * phaseSin;
     if ((reference <= minValue) || (reference >= maxValue) ||
         (injectedIRef <= minValue) || (injectedIRef >= maxValue))
     {
-        pointFlags |= BODE_POINT_CLIPPED;
+        sampleFlags |= BODE_CLIPPED;
         if (injectedIRef < minValue) injectedIRef = minValue;
         else if (injectedIRef > maxValue) injectedIRef = maxValue;
     }
     return injectedIRef;
 }
 
-/* 功率级和电流环在 PWM 前叠加占空比扰动；电压环在这里仅检查占空比限幅。 */
 #pragma CODE_SECTION(Bode_InjectDuty, ".TI.ramfunc")
 float Bode_InjectDuty(const BoostController *p)
 {
     float duty = p->ctr.u;
-
-    if (bodeMode != BODE_VOLTAGE_LOOP)
+    if ((Bode_Injecting != 0U) && (mode != BODE_VOLTAGE_LOOP))
     {
-        duty += config.Amplitude * phaseSin;
+        duty += amplitude * phaseSin;
     }
     if ((p->ctr.u <= p->ctr.MIN_Duty) || (p->ctr.u >= p->ctr.MAX_Duty) ||
         (duty <= p->ctr.MIN_Duty) || (duty >= p->ctr.MAX_Duty))
     {
-        pointFlags |= BODE_POINT_CLIPPED;
+        sampleFlags |= BODE_CLIPPED;
         if (duty < p->ctr.MIN_Duty) duty = p->ctr.MIN_Duty;
         else if (duty > p->ctr.MAX_Duty) duty = p->ctr.MAX_Duty;
     }
     return duty;
 }
 
-/* 单频 DFT：将样本投影到 cos(theta) 和 -sin(theta)，每次只更新两个和。 */
-static inline void Bode_Accumulate(volatile BodePhasor *phasor, float value, Uint16 first)
-{
-    if (first != 0U)
-    {
-        phasor->Dc = value;
-    }
-    value -= phasor->Dc;
-    phasor->I += value * phaseCos;
-    phasor->Q -= value * phaseSin;
-}
-
-/* PWM 写入后调用。先完成当前相位的采集，再把振荡器推进到下一个采样相位。 */
+/* 更新 PWM 后调用：先存当前样本对应的数据，再保存本拍写入的指令供下一拍使用。 */
 #pragma CODE_SECTION(Bode_Collect, ".TI.ramfunc")
 void Bode_Collect(const BoostController *p)
 {
-    float nextCos;
-    float nextSin;
+    if (Bode_Injecting == 0U) return;
 
-    /* 切换频点后先持续注入并等待响应稳定，等待结束才累加。 */
-    if (settleCycles == 0U)
+    if (captureActive != 0U)
     {
-        Uint16 first = (phaseIndex == 0U) && (measureCycles == 0U);
-        /* 读取本次写入的影子值。CMPA 含 PWM 量化，CMPB 决定 SOCA 触发位置。 */
-        Uint16 socCompare = EPwm1Regs.CMPB;
-        float duty = (float)EPwm1Regs.CMPA.half.CMPA * dutyPerTick;
-        if (first != 0U)
-        {
-            firstSocCompare = socCompare;
-        }
-        if (socCompare != firstSocCompare) pointFlags |= BODE_POINT_SOC_MOVED;
+        Uint16 slot = ringWrite;
+        Uint16 next = (slot + 1U) & BODE_RING_MASK;
         if ((p->adc.IL_Raw == 0U) || (p->adc.IL_Raw == 4095U) ||
-            ((bodeMode != BODE_CURRENT_LOOP) &&
+            ((mode != BODE_CURRENT_LOOP) &&
              ((p->adc.Vout_Raw == 0U) || (p->adc.Vout_Raw == 4095U))))
         {
-            pointFlags |= BODE_POINT_ADC_RAIL;
+            sampleFlags |= BODE_ADC_RAIL;
         }
+        if ((mode == BODE_VOLTAGE_LOOP) &&
+            ((p->ctr.V_Ref - p->adc.Vout >= p->ctr.V_Loop.ErrMax) ||
+             (p->ctr.V_Ref - p->adc.Vout <= p->ctr.V_Loop.ErrMin)))
+        {
+            sampleFlags |= BODE_CLIPPED;
+        }
+        if (haveFirstSoc == 0U)
+        {
+            firstSoc = previousSoc;
+            haveFirstSoc = 1U;
+        }
+        else if (firstSoc != previousSoc)
+        {
+            sampleFlags |= BODE_SOC_MOVED;
+        }
+        captureFlags |= sampleFlags | previousFlags;
 
-        /* 功率级：D → 原始标定 Vout/IL。环路：注入后 → 注入前。 */
-        if (bodeMode == BODE_PLANT)
+        if (decimationTick != 0U)
         {
-            Bode_Accumulate(&input, duty, first);
-            Bode_Accumulate(&output1, rawVout, first);
-            Bode_Accumulate(&output2, rawIL, first);
+            decimationTick--;
         }
-        else if (bodeMode == BODE_CURRENT_LOOP)
+        else if (next == ringRead)
         {
-            Bode_Accumulate(&input, duty, first);
-            /* ADC ISR 在写完 PWM 后已把 u 恢复为注入前的 PI 输出。 */
-            Bode_Accumulate(&output1, p->ctr.u, first);
+            captureFlags |= BODE_OVERFLOW;
+            if (Bode_OverflowCount != 0xFFFFU) Bode_OverflowCount++;
+            captureActive = 0U;
         }
         else
         {
-            Bode_Accumulate(&input, injectedIRef, first);
-            Bode_Accumulate(&output1, p->ctr.I_Ref, first);
-            if ((p->ctr.V_Ref - p->adc.Vout >= p->ctr.V_Loop.ErrMax) ||
-                (p->ctr.V_Ref - p->adc.Vout <= p->ctr.V_Loop.ErrMin))
+            decimationTick = decimation - 1U;
+            if (mode == BODE_PLANT)
             {
-                pointFlags |= BODE_POINT_CLIPPED;
+                ring[slot][0] = previousDuty;
+                ring[slot][1] = p->adc.Vout_Raw;
+                ring[slot][2] = p->adc.IL_Raw;
             }
+            else if (mode == BODE_CURRENT_LOOP)
+            {
+                ring[slot][0] = previousDuty;
+                ring[slot][1] = previousBase;
+            }
+            else
+            {
+                ring[slot][0] = (Uint16)(injectedIRef * 1000.0f + 0.5f);
+                ring[slot][1] = (Uint16)(p->ctr.I_Ref * 1000.0f + 0.5f);
+            }
+            ringWrite = next;  /* 先写样本，再发布写索引。 */
+            if (--samplesLeft == 0U) captureActive = 0U;
         }
     }
 
-    /* 每过一个整周期重置相位，降低浮点递推误差随周期累积。 */
-    phaseIndex++;
-    if (phaseIndex == periodSamples)
+    previousDuty = EPwm1Regs.CMPA.half.CMPA;
+    previousSoc = EPwm1Regs.CMPB;
+    if (mode == BODE_CURRENT_LOOP) previousBase = (Uint16)(p->ctr.u * 65535.0f + 0.5f);
+    previousFlags = sampleFlags & BODE_CLIPPED;
+    havePrevious = 1U;
+
+    /* 无论是否采集，注入期间都以原 ADC 频率推进相位。 */
+    if (++phaseIndex == periodSamples)
     {
         phaseIndex = 0U;
         phaseCos = 1.0f;
         phaseSin = 0.0f;
-        if (settleCycles != 0U)
-        {
-            settleCycles--;
-            if (settleCycles == 0U) pointFlags = 0U;
-        }
-        else if (++measureCycles == BODE_MEASURE_CYCLES)
-        {
-            pointState = POINT_COMPLETE;
-        }
     }
     else
     {
-        /* 用和角公式把 (cos, sin) 旋转一个采样步长，避免在 ISR 内求三角函数。 */
-        nextCos = phaseCos + (phaseCos * rotateCosMinusOne - phaseSin * rotateSin);
-        nextSin = phaseSin + (phaseSin * rotateCosMinusOne + phaseCos * rotateSin);
+        float nextCos = phaseCos + (phaseCos * rotateCosMinusOne - phaseSin * rotateSin);
+        phaseSin += phaseSin * rotateCosMinusOne + phaseCos * rotateSin;
         phaseCos = nextCos;
-        phaseSin = nextSin;
     }
 }
 
-/* 将目标频率折算为整数样本周期。量化后相同的相邻频点只保留一个。 */
-static Uint16 Bode_AppendFrequency(float hz)
+#if SCI_COMM_ENABLE
+static Uint16 replyType, replyPoint, replyFlags;
+
+/* 先断开注入和采集，再允许后台清理这批数据。正常调节继续运行。 */
+static void Bode_StopMeasurement(const BoostController *p)
 {
-    Uint16 samples = (Uint16)(config.SampleRateHz / hz + 0.5f);
-    if ((pointCount != 0U) && (pointPeriods[pointCount - 1U] == samples))
-    {
-        return 1U;
-    }
-    if (pointCount == BODE_MAX_POINTS)
-    {
-        return 0U;
-    }
-    pointPeriods[pointCount++] = samples;
-    return 1U;
+    frequencyEnabled = 0U;
+    captureActive = 0U;
+    capturePending = 0U;
+    readyRequested = 0U;
+    if (p->flag.StateM == Wait) started = 0U;
 }
 
-/* 后台处理 Arm 请求：复制 CCS 配置、检查约束、生成对数频率表。 */
-static Uint16 Bode_LatchConfig(const BoostController *p)
+static void Bode_Reply(Uint16 type, Uint16 point, Uint16 flags)
 {
-    Uint16 i;
-    float frequency;
-    float step;
-
-    config = Bode_Config;
-    if ((SCI_COMM_ENABLE == 0U) || (config.Mode != bodeMode) ||
-        (bodeMode < BODE_PLANT) || (bodeMode > BODE_VOLTAGE_LOOP) ||
-        !(config.SampleRateHz >= 70000.0f && config.SampleRateHz <= 90000.0f) ||
-        !(config.StartHz >= 2.0f && config.StartHz <= config.StopHz &&
-          config.StopHz <= config.SampleRateHz / 20.0f) ||
-        ((config.PointsPerDecade < 1U) || (config.PointsPerDecade > 20U)) ||
-        !(config.Amplitude > 0.0f &&
-          config.Amplitude <= ((bodeMode == BODE_VOLTAGE_LOOP) ? 0.5f : 0.02f)) ||
-        !(config.VoutLimit > 0.0f && config.VoutLimit > p->adc.Vout &&
-          config.VoutLimit <= 3.0f * p->adc.Vout_Gain + p->adc.Vout_Offset) ||
-        !(config.ILimit > p->adc.IL && config.ILimit > 0.0f && config.ILimit <= 15.0f) ||
-        !(p->adc.Vin >= 30.0f && p->adc.Vin <= 60.0f))
-    {
-        return 0U;
-    }
-
-    if (((bodeMode == BODE_PLANT) &&
-         !(config.Duty - config.Amplitude > p->ctr.MIN_Duty &&
-           config.Duty + config.Amplitude < p->ctr.MAX_Duty)) ||
-        ((bodeMode == BODE_CURRENT_LOOP) &&
-         !(config.CurrentRef >= 1.0f && config.CurrentRef < config.ILimit)) ||
-        ((bodeMode == BODE_VOLTAGE_LOOP) && !(config.VoutLimit > 75.0f)))
-    {
-        return 0U;
-    }
-
-    /* 每步乘以同一个比值，最后单独补入 StopHz。 */
-    pointCount = 0U;
-    step = powf(10.0f, 1.0f / (float)config.PointsPerDecade);
-    frequency = config.StartHz;
-    for (i = 0U; (i < BODE_MAX_POINTS) && (frequency < config.StopHz); i++)
-    {
-        if (Bode_AppendFrequency(frequency) == 0U) return 0U;
-        frequency *= step;
-    }
-    return (frequency >= config.StopHz) && Bode_AppendFrequency(config.StopHz);
+    replyType = type;
+    replyPoint = point;
+    replyFlags = flags;
 }
 
-/* 后台计算当前频点的步进系数和等待周期数，清零累加器后交给 ADC ISR。 */
-static void Bode_PreparePoint(void)
+static Uint16 Bode_AmplitudeAllowed(const BoostController *p, Uint16 selected,
+                                     float peak, float duty)
 {
-    float angle;
-    float angleSquared;
-    periodSamples = pointPeriods[pointIndex];
-    pointHz = config.SampleRateHz / (float)periodSamples;
+    float maxPeak = (selected == BODE_VOLTAGE_LOOP) ? 0.5f : 0.02f;
+    return (peak > 0.0f) && (peak <= maxPeak) &&
+           ((selected != BODE_PLANT) ||
+            ((duty - peak > p->ctr.MIN_Duty) && (duty + peak < p->ctr.MAX_Duty)));
+}
+
+/* CONFIG 字段：幅值 (1e-6 duty/A)、占空比 (1e-6)、Iref (mA)、OVP (mV)、OCP (mA)。 */
+static Uint16 Bode_ConfigCommand(BoostController *p, const Uint16 *rx)
+{
+    const Uint16 *data = rx + BODE_HEADER_BYTES;
+    Uint16 selected = rx[W_MODE];
+    Uint32 fs = SCIA_ReadLE32(rx + W_FS);
+    float peak = (float)SCIA_ReadLE32(data) * 1e-6f;
+    float duty = (float)SCIA_ReadLE32(data + 4) * 1e-6f;
+    float current = (float)SCIA_ReadLE16(data + 8) * 0.001f;
+    float voltage = (float)SCIA_ReadLE32(data + 10) * 0.001f;
+    float limit = (float)SCIA_ReadLE16(data + 14) * 0.001f;
+
+    if ((selected < BODE_PLANT) || (selected > BODE_VOLTAGE_LOOP) ||
+        (fs < 70000000UL) || (fs > 90000000UL) ||
+        !Bode_AmplitudeAllowed(p, selected, peak, duty) ||
+        (voltage <= 0.0f) || (voltage > 3.0f * p->adc.Vout_Gain + p->adc.Vout_Offset) ||
+        (limit <= 0.0f) || (limit > 15.0f) ||
+        ((selected == BODE_CURRENT_LOOP) && ((current < 1.0f) || (current >= limit))) ||
+        ((selected == BODE_VOLTAGE_LOOP) && (voltage <= 75.0f)))
+    {
+        return BAD_CONFIG;
+    }
+
+    if (started != 0U)
+    {
+        /* 重测可复用已启动的配置。换工作点或模式需先关断并复位。 */
+        return ((selected == mode) && (fs == sampleRateMilliHz) &&
+                (duty == dutyTarget) && (current == currentTarget) &&
+                (voltage == voutLimit) && (limit == ilLimit)) ? 0U : BAD_CONFIG;
+    }
+    if (p->flag.StateM != Wait) return BUSY;
+
+    mode = selected;
+    sampleRateMilliHz = fs;
+    dutyTarget = duty;
+    currentTarget = current;
+    voutLimit = voltage;
+    ilLimit = limit;
+    p->flag.SoftStartEn = SOFTSTART_ENABLE;
+    p->flag.InnerLoopMode = INNER_LOOP_PI;
+    p->flag.OuterLoopMode = OUTER_LOOP_PI;
+    p->flag.VinFeedforwardEnable = 0U;
+    p->flag.IoutFeedforwardEnable = 0U;
+    if (mode == BODE_PLANT) p->flag.CtrlMode = CTRL_MODE_OPEN_LOOP;
+    else if (mode == BODE_CURRENT_LOOP) p->flag.CtrlMode = CTRL_MODE_SINGLE_LOOP;
+    else p->flag.CtrlMode = CTRL_MODE_DUAL_LOOP;
+    return 0U;
+}
+
+static Uint16 Bode_SetFrequency(const BoostController *p, Uint16 point, Uint32 requested, float peak)
+{
+    float angle, angleSquared;
+    if ((point == 0U) || (requested < 2000UL) ||
+        (requested > sampleRateMilliHz / 20UL) ||
+        !Bode_AmplitudeAllowed(p, mode, peak, dutyTarget))
+    {
+        return BAD_CONFIG;
+    }
+    if ((p->flag.StateM != Run) || !Bode_PowerAllowed() ||
+        (readyRequested != 0U) || ((frequencyEnabled == 0U) && (stableTicks < BODE_STABLE_TICKS)))
+    {
+        return BUSY;
+    }
+
+    frequencyEnabled = 0U;
+    pointId = point;
+    periodSamples = (Uint16)((sampleRateMilliHz + requested / 2UL) / requested);
+    actualMilliHz = (sampleRateMilliHz + periodSamples / 2U) / periodSamples;
+    amplitude = peak;
+    phaseIndex = 0U;
+    phaseCos = 1.0f;
+    phaseSin = 0.0f;
+    havePrevious = 0U;
+    previousFlags = 0U;
+    /* 步进角 <= 2*pi/20。小角度级数避免引入放不进工程 ROM 表区的 RTS 三角表。 */
     angle = BODE_TWO_PI / (float)periodSamples;
-    /* 至少 20 个样本/周期，步进角足够小，可用级数绕开链接空间不足的 RTS 三角表。
-     * 直接计算 cos(angle)-1，低频时不会因 cos(angle) 舍入到 1 而丢失修正量。 */
     angleSquared = angle * angle;
     rotateCosMinusOne = angleSquared *
                        (-0.5f + angleSquared * (1.0f / 24.0f - angleSquared / 720.0f));
     rotateSin = angle * (1.0f + angleSquared *
                         (-1.0f / 6.0f + angleSquared * (1.0f / 120.0f - angleSquared / 5040.0f)));
-    settleCycles = (Uint16)ceilf(BODE_MIN_SETTLE * pointHz);
-    if (settleCycles < 8U) settleCycles = 8U;
-    phaseIndex = 0U;
-    measureCycles = 0U;
-    pointFlags = 0U;
-    phaseCos = 1.0f;
-    phaseSin = 0.0f;
-    input = (BodePhasor){0.0f, 0.0f, 0.0f};
-    output1 = input;
-    output2 = input;
-    pointState = POINT_ACTIVE;
+    frequencyEnabled = 1U;
+    return 0U;
 }
 
-#if SCI_COMM_ENABLE
-/* 在后台发送本轮的模式、工作点和预期频点数。 */
-static void Bode_SendHeader(const BoostController *p)
+/* CAPTURE 的 Count 是样本数，数据区为 uint16 降采样倍数。 */
+static Uint16 Bode_StartCapture(Uint16 point, Uint16 count, Uint16 stride)
 {
-    char line[240];
-    snprintf(line, sizeof(line),
-             "BODE_BEGIN,%u,%.8e,%.8e,%.8e,%.8e,%.8e,%.8e,%.8e,%.8e,%.8e,%u\r\n",
-             bodeMode, config.SampleRateHz, config.Amplitude,
-             (float)EPwm1Regs.CMPA.half.CMPA * dutyPerTick,
-             p->ctr.I_Ref, p->ctr.V_Ref, p->adc.Vin, p->adc.Vout,
-             p->adc.IL, p->adc.Iout, pointCount);
-    SCIA_SendString(line);
-}
-
-/* 把 N 个样本的累加结果乘以 2/N，还原单频分量的峰值量级，每个频点发一帧。 */
-static void Bode_SendPoint(void)
-{
-    char line[160];
-    float scale = 2.0f / ((float)periodSamples * (float)BODE_MEASURE_CYCLES);
-    snprintf(line, sizeof(line),
-             "BODE,%u,%.8e,%u,%.8e,%.8e,%.8e,%.8e,%.8e,%.8e\r\n",
-             pointIndex + 1U, pointHz, pointFlags,
-             input.I * scale, input.Q * scale, output1.I * scale, output1.Q * scale,
-             output2.I * scale, output2.Q * scale);
-    SCIA_SendString(line);
-}
-#endif
-
-/* 停止注入和采集，并向 MATLAB 报告结束原因和已发送的频点数。 */
-static void Bode_EndSweep(Uint16 status)
-{
-    sweepRunning = 0U;
-    pointState = POINT_IDLE;
-    Bode_Stop = 0U;
-    Bode_Start = 0U;
-    Bode_Status = status;
-#if SCI_COMM_ENABLE
+    if ((frequencyEnabled == 0U) || (point != pointId)) return BUSY;
+    if ((count == 0U) || (count > BODE_RING_MASK) ||
+        (stride == 0U) || (stride > periodSamples / 20U))
     {
-        char line[32];
-        snprintf(line, sizeof(line), "BODE_END,%u,%u\r\n", status, pointIndex);
-        SCIA_SendString(line);
+        return BAD_CONFIG;
     }
-#endif
+
+    ringRead = 0U;
+    ringWrite = 0U;
+    samplesLeft = count;
+    decimation = stride;
+    decimationTick = 0U;
+    captureRateMilliHz = (sampleRateMilliHz + stride / 2U) / stride;
+    captureFlags = 0U;
+    haveFirstSoc = 0U;
+    sentSamples = 0U;
+    blockSequence = 0U;
+    capturePending = 1U;
+    captureActive = 1U;
+    return 0U;
 }
 
-/* 主循环入口：受理许可和启停请求，发送已完成的频点，准备下一点。 */
+static void Bode_Command(BoostController *p, const Uint16 *rx)
+{
+    Uint16 kind = rx[W_TYPE];
+    Uint16 point = SCIA_ReadLE16(rx + W_POINT);
+    Uint16 length = SCIA_ReadLE16(rx + W_LENGTH);
+    const Uint16 *data = rx + BODE_HEADER_BYTES;
+    Uint16 error = BAD_COMMAND;
+
+    /* STOP 即使在发送数据时也立即撤销注入，当前已排队帧发完才回复。 */
+    if ((kind == BODE_STOP) && (length == 0U))
+    {
+        Bode_StopMeasurement(p);
+        Bode_Reply(BODE_ACK | BODE_STOP, point, 0U);
+        return;
+    }
+    if ((kind == BODE_PING) && (length == 0U))
+    {
+        if ((Bode_Fault == 0U) && (linkLost == 0U)) leaseTicks = BODE_LEASE_TICKS;
+        return;
+    }
+    if ((kind == BODE_HELLO) && (length == 0U))
+    {
+        Bode_Reply(BODE_ACK | BODE_HELLO, point, 0U);
+        return;
+    }
+    if (Bode_Fault != 0U)
+    {
+        Bode_Reply(BODE_ERROR, point, Bode_Fault);
+        return;
+    }
+    if ((capturePending != 0U) || (readyRequested != 0U))
+    {
+        Bode_Reply(BODE_ERROR, point, BUSY);
+        return;
+    }
+
+    leaseTicks = BODE_LEASE_TICKS;
+    if ((kind == BODE_CONFIG) && (length == RX_PAYLOAD_MAX) && (frequencyEnabled == 0U))
+    {
+        error = Bode_ConfigCommand(p, rx);
+    }
+    else if ((kind == BODE_START) && (length == 0U) && (frequencyEnabled == 0U))
+    {
+        if ((mode == 0U) || (Bode_Arm == 0U) || (GpioDataRegs.GPADAT.bit.GPIO12 == 0U) ||
+            (p->adc.Vin < 30.0f) || (p->adc.Vin > 60.0f) ||
+            (p->adc.Vout >= voutLimit) || (p->adc.IL >= ilLimit) ||
+            ((p->flag.StateM != Wait) && (p->flag.StateM != Rise) && (p->flag.StateM != Run)))
+        {
+            error = BAD_CONFIG;
+        }
+        else
+        {
+            readyRequested = 1U;
+            started = 1U;  /* 原 Timer1 状态机随后建立工作点。 */
+            return;
+        }
+    }
+    else if ((kind == BODE_SET_FREQ) && (length == 4U))
+    {
+        error = Bode_SetFrequency(p, point, SCIA_ReadLE32(rx + W_FREQ),
+                                  (float)SCIA_ReadLE32(data) * 1e-6f);
+    }
+    else if ((kind == BODE_CAPTURE) && (length == 2U))
+    {
+        error = Bode_StartCapture(point, SCIA_ReadLE16(rx + W_COUNT), SCIA_ReadLE16(data));
+        if (error == 0U) return;  /* DATA 和 CAPTURE_DONE 即本命令的回复。 */
+    }
+    if (error != 0U) Bode_Reply(BODE_ERROR, point, error);
+    else Bode_Reply(BODE_ACK | kind, point, 0U);
+}
+
+/* CONFIG 回复提供设备实际标定系数（有符号 32 位、1e-6 单位）和 TBPRD。 */
+static void Bode_SendReply(const BoostController *p)
+{
+    Uint16 *data = SCIA_BodeTxPayload();
+    Uint16 length = 0U;
+    Uint16 count = 0U;
+    Uint32 freq = 0UL;
+    if (replyType == (BODE_ACK | BODE_CONFIG))
+    {
+        SCIA_WriteLE32(data, (Uint32)(int32)(p->adc.Vout_Gain * 1e6f));
+        SCIA_WriteLE32(data + 4, (Uint32)(int32)(p->adc.Vout_Offset * 1e6f));
+        SCIA_WriteLE32(data + 8, (Uint32)(int32)(p->adc.IL_Gain * 1e6f));
+        SCIA_WriteLE32(data + 12, (Uint32)(int32)(p->adc.IL_Offset * 1e6f));
+        SCIA_WriteLE16(data + 16, (Uint16)p->pwm.TBPRD);
+        length = 18U;
+    }
+    else if (replyType == (BODE_ACK | BODE_SET_FREQ))
+    {
+        count = periodSamples;
+        freq = actualMilliHz;
+    }
+    else if (replyType == (BODE_ACK | BODE_HELLO))
+    {
+        count = BODE_RING_MASK;
+    }
+    SCIA_BodeQueueFrame(replyType, mode, replyPoint, 0U, count, sampleRateMilliHz, freq, length, replyFlags);
+    replyType = 0U;
+}
+
+/* 缓冲冻结后每次打包至多 16 个样本。块序号和总样本数用于检查漏帧。 */
+static void Bode_SendCapture(void)
+{
+    Uint16 *data = SCIA_BodeTxPayload();
+    Uint16 count = 0U;
+    Uint16 length = 0U;
+    Uint16 channels = (mode == BODE_PLANT) ? 3U : 2U;
+    while ((ringRead != ringWrite) && (count < BODE_BLOCK_SAMPLES))
+    {
+        Uint16 ch;
+        for (ch = 0U; ch < channels; ch++)
+        {
+            SCIA_WriteLE16(data + length, ring[ringRead][ch]);
+            length += 2U;
+        }
+        ringRead = (ringRead + 1U) & BODE_RING_MASK;
+        count++;
+    }
+    if (count != 0U)
+    {
+        SCIA_BodeQueueFrame(BODE_DATA, mode, pointId, blockSequence++, count,
+                        captureRateMilliHz, actualMilliHz, length, captureFlags);
+        sentSamples += count;
+    }
+    else
+    {
+        capturePending = 0U;
+        SCIA_BodeQueueFrame(BODE_CAPTURE_DONE, mode, pointId, blockSequence, sentSamples,
+                        captureRateMilliHz, actualMilliHz, 0U, captureFlags);
+    }
+}
+#endif
+
 void Bode_Service(BoostController *p)
 {
-    if (abortStatus != 0U)
+#if SCI_COMM_ENABLE
+    static Uint16 reportedFault;
+    const Uint16 *frame;
+    Uint16 rxStatus = SCIA_BodeReadFrame(&frame);
+
+    if (rxStatus == SCIA_FRAME_READY) Bode_Command(p, frame);
+    else if (rxStatus == SCIA_FRAME_ERROR) linkLost = 1U;
+    if ((Bode_Fault != 0U) && (reportedFault != Bode_Fault))
     {
-        if (sweepRunning != 0U) Bode_EndSweep(abortStatus);
-        else Bode_Status = abortStatus;
-        return;
+        Bode_StopMeasurement(p);
+        reportedFault = Bode_Fault;
+        Bode_Reply(BODE_ERROR, pointId, Bode_Fault);
     }
-    /* Arm 只允许建立工作点；Start 要等 Run 且稳定才会生效。 */
-    if (armed == 0U)
+    if (linkLost != 0U)
     {
-        Bode_Start = 0U;
-        Bode_Stop = 0U;
-        if ((Bode_Arm != 0U) && (p->flag.StateM == Wait))
-        {
-            if (Bode_LatchConfig(p) != 0U)
-            {
-                Bode_Status = BODE_WAIT_RUN;
-                armed = 1U;
-            }
-            else
-            {
-                Bode_Status = BODE_BAD_CONFIG;
-                Bode_Arm = 0U;
-            }
-        }
-        return;
+        Bode_StopMeasurement(p);
+        linkLost = 0U;
+        SCIA_BodeResetRx();
+        if (Bode_Fault == 0U) Bode_Reply(BODE_ERROR, pointId, LINK_LOST);
     }
 
-    if (sweepRunning != 0U)
-    {
-        if (Bode_Stop != 0U)
-        {
-            Bode_EndSweep(BODE_STOPPED);
-        }
-        /* ADC 已停止写累加器，后台可以读取结果，不影响下一次采样。 */
-        else if (pointState == POINT_COMPLETE)
-        {
-#if SCI_COMM_ENABLE
-            Bode_SendPoint();
-#endif
-            pointIndex++;
-            if ((abortStatus == 0U) && (Bode_Stop == 0U))
-            {
-                if (pointIndex == pointCount) Bode_EndSweep(BODE_DONE);
-                else Bode_PreparePoint();
-            }
-        }
-        return;
-    }
+    if (!SCIA_BodePump()) return;
 
-    if (Bode_Stop != 0U)
+    if (replyType != 0U)
     {
-        Bode_Start = 0U;
-        Bode_Stop = 0U;
+        Bode_SendReply(p);
     }
-    if ((p->flag.StateM != Run) || (stableTicks < BODE_STABLE_TICKS))
+    else if ((readyRequested != 0U) && (p->flag.StateM == Run) &&
+             (stableTicks >= BODE_STABLE_TICKS) && Bode_PowerAllowed())
     {
-        Bode_Start = 0U;
-        if (Bode_Status < BODE_DONE) Bode_Status = BODE_WAIT_RUN;
-        return;
+        readyRequested = 0U;
+        SCIA_BodeQueueFrame(BODE_ACK | BODE_START, mode, 0U, 0U, 0U,
+                        sampleRateMilliHz, 0UL, 0U, 0U);
     }
-    if ((Bode_Status < BODE_DONE) && (Bode_PowerAllowed() != 0U))
+    else if ((capturePending != 0U) && (captureActive == 0U) && (Bode_Fault == 0U))
     {
-        Bode_Status = BODE_READY;
+        Bode_SendCapture();
     }
-    if ((Bode_Start != 0U) && (Bode_PowerAllowed() != 0U))
-    {
-        Bode_Start = 0U;
-        pointIndex = 0U;
-        Bode_PreparePoint();
-        Bode_Status = BODE_RUNNING;
-#if SCI_COMM_ENABLE
-        Bode_SendHeader(p);
+#else
+    (void)p;
 #endif
-        /* 实验头发完后才允许 ADC 开始注入。 */
-        sweepRunning = 1U;
-    }
 }

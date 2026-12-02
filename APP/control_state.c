@@ -401,11 +401,6 @@ static void StateMRise(BoostController *p)
 #pragma CODE_SECTION(StateMRun, ".TI.ramfunc")
 static void StateMRun(BoostController *p)
 {
-    // 进入 Run 后由 Timer1 判断工作点是否稳定，供后台受理 Start。
-    if (Bode_Enabled != 0U)
-    {
-        Bode_CheckOperatingPoint(p);
-    }
 //    LED1_OFF; LED2_OFF; LED3_OFF; LED4_ON; LED5_OFF; // 指示正常运行状态
     // 在运行状态下，PI控制器应在定时器中断中持续运行。
     // 此函数可用于处理任何特定于运行状态的、以较慢速率检查的逻辑。

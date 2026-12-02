@@ -8,6 +8,7 @@
 #include "timer1.h"
 #include "led.h"
 #include "boost_app.h"
+#include "bode_sweep.h"
 #include "control_state.h"
 
 
@@ -57,6 +58,11 @@ interrupt void Timer1_IRQn(void)
     EALLOW;
     LED1_TOGGLE;
 //    SlowP(p);
+    if (Bode_Enabled != 0U)
+    {
+        // 同一 5 ms 节拍监测工作点和主机是否失联。
+        Bode_TimerTick(p);
+    }
     State_M(p);
     EDIS;
 

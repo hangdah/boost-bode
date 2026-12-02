@@ -2,7 +2,7 @@
 
 ## 项目定位
 
-`dah_boost_bode` 是基于 TMS320F28335 的同步整流 Boost Bode 扫频工程，支持功率级响应、单电流 PI 环增益和双 PI 配置下的电压环增益。CCS 负责配置和启停，SCI 输出 I/Q，MATLAB 计算幅相。操作见 `README.md`，硬件参数以 `600w_boost_spec.md` 为准。
+`dah_boost_bode` 是基于 TMS320F28335 的 Boost Bode 扫频工程，支持功率级、单电流 PI 环和双 PI 电压环测量。MATLAB 下发频点、等待、请求采样并计算幅相，DSP 保留实时控制和保护，通过 SCI 分块发送原始整数样本。操作见 `README.md`，硬件参数以 `600w_boost_spec.md` 为准。
 
 ## 修改约束
 
@@ -22,7 +22,7 @@
 - `control_sampling.c`：ADC 结果换算和 IIR。
 - `control_pwm.c`：PWM 参数、占空比更新和启停。
 - `control_state.c`：状态机、软启动及软件保护函数。
-- `bode_sweep.c`：扫频配置、实验许可、正弦注入、同步累加和 SCI 逐点调度。
+- `bode_sweep.c`：接收主机命令、实验许可、正弦注入和采样缓冲。
 - `adc.c`：SEQ1 主路径为采样 → 控制计算 → PWM 更新；Timer1 每 5 ms 调用 `State_M()`。
 - `function.h` 保留兼容聚合接口，当前中断模块直接包含所需接口。
 - `timer0.c`、`mppt.c`、`exit.c` 未在当前启动流程启用；SCI 默认开启，DAC 默认关闭。
@@ -43,10 +43,10 @@
 
 ## 扫频行为
 
-- `Bode_Config.Mode` 在时基启动前锁定。选中扫频模式后 GPIO12 复用为低有效 TZ1，PWM 等待 `Bode_Arm`，进入 `Run` 且稳定后接受 `Bode_Start`。关断后需复位才能切换模式。
-- SEQ1 计算占空比或电流参考扰动，PWM 更新后做单频 I/Q 累加。功率级使用未滤波标定采样，环路结果包含现有反馈 IIR。扫频只使用 PI，两路前馈关闭。
-- 后台生成频点并发送 `BODE_BEGIN/BODE/BODE_END`。`BoostBodeMonitor.m` 负责复数比值、绘图及 CSV。与普通波形 SCI 数据分时。
-- 限幅、ADC 触轨和 CMPB 变化使频点无效。实验用 IL/Vout 越限及 TZ 关断独立于普通模式软件保护。默认频率 10–2000 Hz，10 点/十倍频程，实测采样率、扰动幅值和实验限值由操作者填写。
+- CCS 在时基启动前设置 `Bode_EnableOnBoot`。GPIO12 复用为低有效 TZ1，`Bode_Arm` 和 MATLAB `START` 共同许可原软启动。工作点稳定后 DSP 回 READY，切换模式或工作点需关断后复位。
+- MATLAB 生成频率表并用 `SET_FREQ`、`CAPTURE` 逐点操作。SEQ1 保留真实控制调用率，扰动相位每拍推进，采样窗内按指定间隔将整数样本写入固定缓冲。DSP 不做 I/Q 或幅相计算。
+- SCI 帧处理集中在 `sci.c`，115200 baud，采满后分块发。CRC、序号和状态用于拒绝损坏数据。MATLAB 保存原始和拟合结果。
+- STOP、接收错误或 2 s 保活超时撤销扰动。撤销本地许可、实验越限或 TZ 故障关断 PWM。采样对齐和 ISR 时序需上板测量。
 
 ## 构建与验证
 

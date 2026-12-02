@@ -85,8 +85,8 @@ void BoostScheduler_Start(void)
     PieCtrlRegs.PIEACK.all = 0xFFFF;
     EDIS;
 
-    // 在开启 PWM 时基与中断前锁定 CCS 里选择的测量模式。
-    Bode_Init(&boost_converter);
+    // CCS 选择是否启用扫频服务，具体模式由 MATLAB 下发。
+    Bode_Init();
     EPWM_TimeBase_Start();
     Timer1_Start();
 
@@ -99,7 +99,7 @@ void BoostScheduler_Start(void)
  */
 void BoostApp_BackgroundTask(void)
 {
-    // 扫频期间在后台推进频点并发送 SCI 结果，快速中断只负责注入与采集。
+    // 扫频服务在后台收命令、分块发送原始样本。
     if (Bode_Enabled != 0U)
     {
         Bode_Service(&boost_converter);
