@@ -5,6 +5,7 @@
  */
 
 #include "boost_app.h"
+#include "bode_sweep.h"
 #include "control_config.h"
 #include "control_pwm.h"
 #include "adc.h"
@@ -84,6 +85,8 @@ void BoostScheduler_Start(void)
     PieCtrlRegs.PIEACK.all = 0xFFFF;
     EDIS;
 
+    // 在开启 PWM 时基与中断前锁定 CCS 里选择的测量模式。
+    Bode_Init(&boost_converter);
     EPWM_TimeBase_Start();
     Timer1_Start();
 
@@ -96,6 +99,13 @@ void BoostScheduler_Start(void)
  */
 void BoostApp_BackgroundTask(void)
 {
+    // 扫频期间在后台推进频点并发送 SCI 结果，快速中断只负责注入与采集。
+    if (Bode_Enabled != 0U)
+    {
+        Bode_Service(&boost_converter);
+        return;
+    }
+
 #if DAC_DEBUG_ENABLE
     DacDebug_Service(&DAC_Debug_1);
 #endif

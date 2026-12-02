@@ -5,6 +5,7 @@
  */
 
 #include "control_state.h"
+#include "bode_sweep.h"
 #include "control_algorithm.h"
 #include "control_internal.h"
 #include "control_pwm.h"
@@ -156,9 +157,12 @@ static void StateMWait(BoostController *p)
 {
     static unsigned int CntS = 0;
 //    LED1_OFF; LED2_ON; LED3_OFF; LED4_OFF; LED5_OFF;
-    CntS++;
+    // 扫频可能长期等待 Arm，计数到达门槛后保持，避免溢出。
+    if (CntS <= 300U) CntS++;
     // 等待约300次调用 (在5ms的中断周期下，约为1.5秒)
-    if((CntS > 300) && (p->flag.Error == Error_NOERR)) {
+    if ((CntS > 300U) && (p->flag.Error == Error_NOERR) &&
+        ((Bode_Enabled == 0U) || (Bode_PowerAllowed() != 0U)))
+    {
         CntS = 0; // 为下次进入此状态复位计数器
         p->flag.StateM = Rise; // 转换到软启动状态
     }
@@ -301,6 +305,12 @@ static Uint16 StateMRiseUpdate(BoostController *p, Uint16 rampEnabled)
             return 0U;
     }
 
+    // 用实验设定的工作点替代开环/单环默认目标，复用原来的斜坡。
+    if (Bode_Enabled != 0U)
+    {
+        target = Bode_RiseTarget(target);
+    }
+
     // 禁用软启动时直接跳到当前模式的目标值
     if (rampEnabled == 0U)
     {
@@ -335,6 +345,12 @@ static Uint16 StateMRiseUpdate(BoostController *p, Uint16 rampEnabled)
 static void StateMRise(BoostController *p)
 {
     Uint16 rampDone;
+
+    // Rise 首次使能 PWM 前再次确认扫频许可与 TZ1 状态。
+    if ((Bode_Enabled != 0U) && (Bode_PowerAllowed() == 0U))
+    {
+        return;
+    }
 
     // 每次重新进入Rise状态时只执行一次安全初始化
     if (p->flag.RiseInitialized == 0U)
@@ -385,6 +401,11 @@ static void StateMRise(BoostController *p)
 #pragma CODE_SECTION(StateMRun, ".TI.ramfunc")
 static void StateMRun(BoostController *p)
 {
+    // 进入 Run 后由 Timer1 判断工作点是否稳定，供后台受理 Start。
+    if (Bode_Enabled != 0U)
+    {
+        Bode_CheckOperatingPoint(p);
+    }
 //    LED1_OFF; LED2_OFF; LED3_OFF; LED4_ON; LED5_OFF; // 指示正常运行状态
     // 在运行状态下，PI控制器应在定时器中断中持续运行。
     // 此函数可用于处理任何特定于运行状态的、以较慢速率检查的逻辑。

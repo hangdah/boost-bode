@@ -5,6 +5,7 @@
  */
 
 #include "control_algorithm.h"
+#include "bode_sweep.h"
 #include "control_internal.h"
 
 static inline float SMC_sat(float x);
@@ -537,11 +538,19 @@ void Control_Loop_Compute(BoostController *p)
             // 电流内环在每次控制计算中运行，以保持快速电流响应。
             if (p->flag.InnerLoopMode == INNER_LOOP_PI)
             {
+                // 电压环测量只扰动送给电流 PI 的局部参考，I_Ref 保留为注入前的量。
+                float currentReference = p->ctr.I_Ref;
+                if (Bode_Injecting != 0U)
+                {
+                    currentReference = Bode_InjectCurrentReference(currentReference,
+                                                                  p->ctr.V_Loop.OutMin,
+                                                                  p->ctr.V_Loop.OutMax);
+                }
                 // 叠加输入电压前馈，并对最终占空比指令再次限幅。
                 p->ctr.Duty_FF = Vin_Feedforward_Compute(p);
                 p->ctr.Duty_Feedback = PI_ComputeIncremental_AntiWindupLimited(
                     &p->ctr.I_Loop,
-                    p->ctr.I_Ref,
+                    currentReference,
                     p->adc.IL,
                     p->ctr.MIN_Duty - p->ctr.Duty_FF,
                     p->ctr.MAX_Duty - p->ctr.Duty_FF);

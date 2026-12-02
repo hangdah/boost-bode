@@ -8,6 +8,7 @@
 #include "adc.h"
 #include "led.h"
 #include "boost_app.h"
+#include "bode_sweep.h"
 #include "control_sampling.h"
 #include "control_algorithm.h"
 #include "control_pwm.h"
@@ -71,10 +72,27 @@ interrupt void adc_isr(void)
     {
         // 1. ADC采样
         Process_Valley_Samples(p);
-        // 2. 环路计算
-        Control_Loop_Compute(p);
-        // 3. PWM更新
-        PWM_Update(p);
+        // 扫频模式先检查许可和保护，再进入控制计算和 PWM 更新。
+        if ((Bode_Enabled == 0U) || (Bode_BeginSample(p) != 0U))
+        {
+            // 2. 环路计算
+            Control_Loop_Compute(p);
+            // 3. PWM更新
+            if (Bode_Injecting != 0U)
+            {
+                // 临时叠加并写入 PWM，恢复 u 后可同时采到注入前后的量。
+                // 开环下恢复 u 也能避免下次中断在上一拍扰动值上再次叠加。
+                float baseDuty = p->ctr.u;
+                p->ctr.u = Bode_InjectDuty(p);
+                PWM_Update(p);
+                p->ctr.u = baseDuty;
+                Bode_Collect(p);
+            }
+            else
+            {
+                PWM_Update(p);
+            }
+        }
         // 4. DAC数据Get
 #if DAC_DEBUG_ENABLE
         DacDebug_DataGet(&DAC_Debug_1, p->pwm.Duty);
@@ -84,27 +102,35 @@ interrupt void adc_isr(void)
     }
     else if (AdcRegs.ADCST.bit.INT_SEQ2 == 1)
     {
-        // 1. ADC采样
-        Process_Peak_Samples(p);
-        // 2. 环路计算
-        Control_Loop_Compute(p);
-        // 3. PWM更新
-        PWM_Update(p);
-        // 4. DAC数据Get
+        // 扫频相位只随 SEQ1 推进，避免混入其他采样时刻。
+        if (Bode_Enabled == 0U)
+        {
+            // 1. ADC采样
+            Process_Peak_Samples(p);
+            // 2. 环路计算
+            Control_Loop_Compute(p);
+            // 3. PWM更新
+            PWM_Update(p);
+            // 4. DAC数据Get
 #if DAC_DEBUG_ENABLE
-        DacDebug_DataGet(&DAC_Debug_1, p->pwm.Duty);
+            DacDebug_DataGet(&DAC_Debug_1, p->pwm.Duty);
 #endif
+        }
 
         AdcRegs.ADCST.bit.INT_SEQ2_CLR = 1;
     }
 
 #if SCI_COMM_ENABLE
-    // data_1~data_4: Vin, Vout, IL, duty command u
-    SCIA_Debug_Capture(&SCIA_Debug_1,
-                       p->adc.Vin,
-                       p->adc.Vout,
-                       p->adc.IL,
-                       p->ctr.u);
+    // 扫频时 SCI 由后台发送逐频 I/Q 帧，此处只捕获普通波形快照。
+    if (Bode_Enabled == 0U)
+    {
+        // data_1~data_4: Vin, Vout, IL, duty command u
+        SCIA_Debug_Capture(&SCIA_Debug_1,
+                           p->adc.Vin,
+                           p->adc.Vout,
+                           p->adc.IL,
+                           p->ctr.u);
+    }
 #endif
 
     PieCtrlRegs.PIEACK.all = PIEACK_GROUP1;

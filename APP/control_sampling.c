@@ -36,6 +36,9 @@ void Process_Valley_Samples(BoostController *p)
     float Raw_Result_1 = (float)(AdcRegs.ADCRESULT1 >> 4);
     float Raw_Result_2 = (float)(AdcRegs.ADCRESULT2 >> 4);
     float Raw_Result_3 = (float)(AdcRegs.ADCRESULT3 >> 4);
+    // 保留同一次 SEQ1 转换的原始码给扫频使用，控制反馈继续走下方 IIR。
+    p->adc.IL_Raw = (Uint16)Raw_Result_0;
+    p->adc.Vout_Raw = (Uint16)Raw_Result_1;
 
     // 滤波和单位转换后存入全局变量
     TempIL_ = (Raw_Result_0 * ADC_Transform) * IIR_ALPHA + (1.0f - IIR_ALPHA) * TempIL_;

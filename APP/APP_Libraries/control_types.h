@@ -113,6 +113,8 @@ typedef struct
     float   Vin_Offset;     // Vin 标定偏置 (预留)
     float   Iout_Gain;      // Iout 标定增益 (预留)
     float   Iout_Offset;    // Iout 标定偏置 (预留)
+    Uint16  IL_Raw;         // SEQ1 的电感电流原始码，供扫频使用
+    Uint16  Vout_Raw;       // SEQ1 的输出电压原始码，供扫频使用
 } AdcValues;
 
 /*****************************PI控制器模块*****************/
