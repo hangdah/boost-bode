@@ -5,6 +5,8 @@
  */
 
 #include "boost_app.h"
+#include "control_config.h"
+#include "control_pwm.h"
 #include "adc.h"
 #include "timer1.h"
 #include "epwm.h"
@@ -27,8 +29,6 @@ static BoostController boost_converter;
 
 static void MCU_Init(void);
 static void Interrupt_Init(void);
-static void BoostControl_Init(BoostController *p_boost);
-static void Board_Init(Uint16 pwm_tbprd);
 
 BoostController *GetBoostHandle(void)
 {
@@ -48,8 +48,26 @@ void BoostApp_Init(void)
      * PWM_Values_Init(), so freeze the ePWM time base before control setup.
      */
     EPWM_TimeBase_Freeze();
-    BoostControl_Init(&boost_converter);
-    Board_Init((Uint16)Get_TBPRD(&boost_converter));
+    boost_converter_Init(&boost_converter);
+    Control_Init(&boost_converter);
+
+    LED_Init();
+    Timer1_Init(CPU_FREQ_MHZ, SUPERVISORY_PERIOD_US);
+    EPWM1_Init((Uint16)Get_TBPRD(&boost_converter));
+
+    // Disable both ePWM outputs before enabling any interrupt source.
+    PWM_Disable();
+    ADC_Init();
+
+#if SCI_COMM_ENABLE
+    SCIA_Init(SCIA_DEFAULT_BAUD);
+    SCIA_Debug_Init(&SCIA_Debug_1, SCIA_DEBUG_UPDATE_DIV);
+#endif
+
+#if DAC_DEBUG_ENABLE
+    TLV5620_Init();
+    DacDebug_Init(&DAC_Debug_1, 0.0f, 0.7f, 20U, 0U, 0U);
+#endif
 }
 
 /**
@@ -117,37 +135,4 @@ static void Interrupt_Init(void)
     EALLOW;
     PieCtrlRegs.PIEACK.all = 0xFFFF;
     EDIS;
-}
-
-/**
- * @brief  Initialize the Boost software object and control parameters.
- */
-static void BoostControl_Init(BoostController *p_boost)
-{
-    boost_converter_Init(p_boost);
-    Control_Init(p_boost);
-}
-
-/**
- * @brief  Configure board peripherals while keeping all time bases stopped.
- */
-static void Board_Init(Uint16 pwm_tbprd)
-{
-    LED_Init();
-    Timer1_Init(CPU_FREQ_MHZ, SUPERVISORY_PERIOD_US);
-    EPWM1_Init(pwm_tbprd);
-
-    // Disable both ePWM outputs before enabling any interrupt source.
-    PWM_Disable();
-    ADC_Init();
-
-#if SCI_COMM_ENABLE
-    SCIA_Init(SCIA_DEFAULT_BAUD);
-    SCIA_Debug_Init(&SCIA_Debug_1, SCIA_DEBUG_UPDATE_DIV);
-#endif
-
-#if DAC_DEBUG_ENABLE
-    TLV5620_Init();
-    DacDebug_Init(&DAC_Debug_1, 0.0f, 0.7f, 20U, 0U, 0U);
-#endif
 }

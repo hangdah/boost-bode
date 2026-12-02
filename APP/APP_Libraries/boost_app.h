@@ -7,7 +7,7 @@
 #ifndef APP_APP_LIBRARIES_BOOST_APP_H_
 #define APP_APP_LIBRARIES_BOOST_APP_H_
 
-#include "function.h"
+#include "control_types.h"
 
 BoostController *GetBoostHandle(void);
 void BoostApp_Init(void);

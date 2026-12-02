@@ -6,13 +6,10 @@
  */
 
 #include "timer0.h"
-#include "function.h" // 包含模块化后的头文件
+#include "boost_app.h"
+#include "control_sampling.h"
 #include "led.h"
 
-// --- 模块化重构核心 ---
-// 声明在 main.c 中定义的外部 "getter" 函数
-extern BoostController* GetBoostHandle(void);
-// ----------------------
 
 // Timer0_Init 函数保持不变
 void Timer0_Init(float Freq, float Period)

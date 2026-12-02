@@ -7,17 +7,15 @@
 
 #include "adc.h"
 #include "led.h"
-#include "function.h" // 包含模块化后的头文件
+#include "boost_app.h"
+#include "control_sampling.h"
+#include "control_algorithm.h"
+#include "control_pwm.h"
 #include "dac.h"
 #include "sci.h"
 #include "DSP2833x_Device.h"
 #include "DSP2833x_Examples.h"
 
-// --- 模块化重构核心 ---
-// 声明在 main.c 中定义的外部 "getter" 函数
-// 这使得本文件可以安全地访问到主控制器句柄
-extern BoostController* GetBoostHandle(void);
-// ----------------------
 
 
 // ADC_Init 函数保持不变，因为你要求不修改初始化代码
@@ -101,7 +99,7 @@ interrupt void adc_isr(void)
     }
 
 #if SCI_COMM_ENABLE
-    // data_1~data_4当前依次映射IL、I_Ref、Duty和Vout
+    // data_1~data_4: Vin, Vout, IL, duty command u
     SCIA_Debug_Capture(&SCIA_Debug_1,
                        p->adc.Vin,
                        p->adc.Vout,

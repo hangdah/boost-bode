@@ -7,12 +7,9 @@
 
 #include "timer1.h"
 #include "led.h"
-#include "function.h" // 包含模块化后的头文件
+#include "boost_app.h"
+#include "control_state.h"
 
-// --- 模块化重构核心 ---
-// 声明在 main.c 中定义的外部 "getter" 函数
-extern BoostController* GetBoostHandle(void);
-// ----------------------
 
 #pragma CODE_SECTION(Timer1_IRQn, ".TI.ramfunc")
 
